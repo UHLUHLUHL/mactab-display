@@ -27,3 +27,14 @@ func TestRoundTripAndRepair(t *testing.T) {
 		t.Fatalf("repair: %+v", got)
 	}
 }
+
+func TestQuality(t *testing.T) {
+	for q, want := range map[string]float64{"standard": 1, "high": 2, "max": 1, "": 1} {
+		s := Default()
+		s.Quality = q
+		s = s.Valid()
+		if got := s.BitrateScale(); got != want {
+			t.Errorf("quality %q: scale %v, want %v", q, got, want)
+		}
+	}
+}

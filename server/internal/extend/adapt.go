@@ -49,7 +49,8 @@ const (
 // with an exponentially growing wait for a rung that failed shortly after being tried.
 type controller struct {
 	ladder  []video.Choice
-	maxBps  int // user cap, 0 for none
+	maxBps  int     // user cap, 0 for none
+	scale   float64 // nominal multiplier (Options.BitrateScale), 1 for the design rate
 	rung    int
 	bitrate int
 
@@ -62,8 +63,11 @@ type controller struct {
 	stableSecs  int   // seconds without a decrease in this rung
 }
 
-func newController(ladder []video.Choice, maxBps, rung, bitrate int) *controller {
-	c := &controller{ladder: ladder, maxBps: maxBps, sinceUp: -1, upWait: make([]int, len(ladder))}
+func newController(ladder []video.Choice, maxBps int, scale float64, rung, bitrate int) *controller {
+	if scale <= 0 {
+		scale = 1
+	}
+	c := &controller{ladder: ladder, maxBps: maxBps, scale: scale, sinceUp: -1, upWait: make([]int, len(ladder))}
 	for i := range c.upWait {
 		c.upWait[i] = firstUpWaitSecs
 	}
@@ -75,7 +79,7 @@ func newController(ladder []video.Choice, maxBps, rung, bitrate int) *controller
 }
 
 func (c *controller) nominal(r int) int {
-	n := video.NominalBitrate(c.ladder[r])
+	n := int(float64(video.NominalBitrate(c.ladder[r])) * c.scale)
 	if c.maxBps > 0 && n > c.maxBps {
 		n = c.maxBps
 	}

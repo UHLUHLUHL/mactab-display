@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <ServiceManagement/ServiceManagement.h>
 #include "menubar_bridge.h"
 #include "_cgo_export.h"
 
@@ -107,4 +108,14 @@ int MBApprove(const char *title, const char *message, int timeoutSec) {
 void MBOpenURL(const char *url) {
     NSString *s = [NSString stringWithUTF8String:url];
     dispatch_async(dispatch_get_main_queue(), ^{ [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:s]]; });
+}
+
+int MBLoginItem(int set) {
+    SMAppService *svc = [SMAppService mainAppService];
+    if (set >= 0) {
+        NSError *e = nil;
+        BOOL ok = set ? [svc registerAndReturnError:&e] : [svc unregisterAndReturnError:&e];
+        if (!ok) NSLog(@"mactab: login item %s: %@", set ? "register" : "unregister", e.localizedDescription);
+    }
+    return svc.status == SMAppServiceStatusEnabled ? 1 : 0;
 }

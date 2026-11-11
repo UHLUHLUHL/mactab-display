@@ -5,7 +5,7 @@ package menubar
 
 /*
 #cgo CFLAGS: -x objective-c -fobjc-arc -mmacosx-version-min=14.0
-#cgo LDFLAGS: -framework AppKit -framework Foundation
+#cgo LDFLAGS: -framework AppKit -framework Foundation -framework ServiceManagement
 #include <stdlib.h>
 #include "menubar_bridge.h"
 */
@@ -83,6 +83,20 @@ func Approve(title, message string, timeoutSec int) bool {
 	defer C.free(unsafe.Pointer(t))
 	defer C.free(unsafe.Pointer(m))
 	return C.MBApprove(t, m, C.int(timeoutSec)) != 0
+}
+
+// LoginItem reports whether MacTab opens at login (macOS Login Items).
+func LoginItem() bool { return C.MBLoginItem(-1) == 1 }
+
+// SetLoginItem adds MacTab to, or removes it from, the user's Login Items.
+// macOS may ask the user to approve it in System Settings; the result is
+// what is in effect afterwards.
+func SetLoginItem(on bool) bool {
+	v := 0
+	if on {
+		v = 1
+	}
+	return C.MBLoginItem(C.int(v)) == 1
 }
 
 // OpenURL opens url with the default handler.

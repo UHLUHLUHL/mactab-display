@@ -27,6 +27,7 @@ import (
 	"github.com/luke/android-mac/server/internal/discovery"
 	"github.com/luke/android-mac/server/internal/extend"
 	"github.com/luke/android-mac/server/internal/macvideo"
+	"github.com/luke/android-mac/server/internal/menubar"
 	"github.com/luke/android-mac/server/internal/monoclock"
 	"github.com/luke/android-mac/server/internal/pairing"
 	"github.com/luke/android-mac/server/internal/session"
@@ -54,7 +55,21 @@ func main() {
 	pairDir := flag.String("pairing", "", "folder for the Mac's TLS identity and paired tablets (\"\" = ~/Library/Application Support/MacTab)")
 	unpair := flag.Bool("unpair", false, "forget every paired tablet before starting")
 	appMode := flag.Bool("app", inAppBundle(), "run as the menu bar app (default inside MacTab.app)")
+	login := flag.String("login", "", "inside MacTab.app: on, off or status of opening at login, then exit")
 	flag.Parse()
+
+	if *login != "" {
+		on := menubar.LoginItem()
+		switch *login {
+		case "on", "off":
+			on = menubar.SetLoginItem(*login == "on")
+		case "status":
+		default:
+			log.Fatalf("-login %q: want on, off or status", *login)
+		}
+		fmt.Println("open at login:", on)
+		return
+	}
 
 	dir := *pairDir
 	if dir == "" {

@@ -26,6 +26,7 @@ type Options struct {
 	FPS                 int    // highest rate to try, default 120
 	Codec               string // video.CodecAuto (default), CodecH264 or CodecHEVC
 	Bitrate             int    // highest average bps, 0 for each rung's nominal (video.NominalBitrate)
+	BitrateScale        float64 // multiplies each rung's nominal bitrate (0 or 1: design rate); a strong link can carry more for finer detail
 	PacingBps           int64  // send rate within a frame, default 120 Mbps
 	Adapt               string // AdaptMotion (default), AdaptClarity or AdaptOff
 	ProfilePath         string // per-network memory; "" for the default, "-" for none
@@ -97,7 +98,7 @@ func open(opt Options, prof *profiles, h session.Hello, remote net.Addr) (*Displ
 			rung, bitrate = r, p.Bitrate
 		}
 	}
-	ctrl := newController(ladder, opt.Bitrate, rung, bitrate)
+	ctrl := newController(ladder, opt.Bitrate, opt.BitrateScale, rung, bitrate)
 	if bitrate == 0 {
 		ctrl.bitrate = ctrl.nominal(ctrl.rung) // a fresh network starts at full rate and backs off
 	}
@@ -352,8 +353,8 @@ func (d *Display) Apply(o Options) error {
 		return nil
 	}
 	opt := d.opt
-	opt.MaxWidth, opt.MaxHeight, opt.FPS, opt.Codec, opt.Adapt, opt.ShowCursor, opt.Bitrate =
-		o.MaxWidth, o.MaxHeight, o.FPS, o.Codec, o.Adapt, o.ShowCursor, o.Bitrate
+	opt.MaxWidth, opt.MaxHeight, opt.FPS, opt.Codec, opt.Adapt, opt.ShowCursor, opt.Bitrate, opt.BitrateScale =
+		o.MaxWidth, o.MaxHeight, o.FPS, o.Codec, o.Adapt, o.ShowCursor, o.Bitrate, o.BitrateScale
 	opt.ProfilePath = "-" // withDefaults must not replace the kept value below
 	opt = opt.withDefaults()
 	opt.ProfilePath = d.opt.ProfilePath
@@ -379,7 +380,7 @@ func (d *Display) Apply(o Options) error {
 		}
 	}
 	d.opt, d.landscape = opt, landscape
-	d.ctrl = newController(ladder, opt.Bitrate, 0, 0)
+	d.ctrl = newController(ladder, opt.Bitrate, opt.BitrateScale, 0, 0)
 	d.ctrl.bitrate = d.ctrl.nominal(0)
 	d.target, d.bitrate = ladder[0], d.ctrl.bitrate
 	reconf, cfg := d.reconf, d.configLocked()

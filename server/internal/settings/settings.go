@@ -17,12 +17,13 @@ type Settings struct {
 	Adapt         string  `json:"adapt"`         // "motion", "clarity" or "off"
 	Codec         string  `json:"codec"`         // "auto", "hevc" or "h264"
 	ShowCursor    bool    `json:"showCursor"`    // draw the Mac cursor into the video
+	Quality       string  `json:"quality"`       // bitrate: "standard" (design rate) or "high" (2×)
 	PressureGamma float64 `json:"pressureGamma"` // 1 linear
 }
 
 // Default is what a first launch uses.
 func Default() Settings {
-	return Settings{Mode: "extend", FPS: 120, Adapt: "motion", Codec: "auto", ShowCursor: true, PressureGamma: 1}
+	return Settings{Mode: "extend", FPS: 120, Adapt: "motion", Codec: "auto", ShowCursor: true, Quality: "standard", PressureGamma: 1}
 }
 
 // Valid replaces unknown values with defaults.
@@ -40,6 +41,9 @@ func (s Settings) Valid() Settings {
 	if s.Codec != "auto" && s.Codec != "hevc" && s.Codec != "h264" {
 		s.Codec = d.Codec
 	}
+	if s.Quality != "standard" && s.Quality != "high" {
+		s.Quality = d.Quality
+	}
 	if s.MaxWidth < 0 || (s.MaxWidth > 0 && s.MaxWidth < 320) {
 		s.MaxWidth = 0
 	}
@@ -47,6 +51,17 @@ func (s Settings) Valid() Settings {
 		s.PressureGamma = d.PressureGamma
 	}
 	return s
+}
+
+// BitrateScale is the multiplier Quality puts on each rung's nominal bitrate.
+// Home 5 GHz Wi-Fi, 2560×1598 HEVC 120 fps under a noise load: 2× (49 Mbps) kept
+// 120 fps at +2 ms; 3× (74 Mbps) dropped to 75–105 fps with 11–43 ms delay, so
+// there is no higher step.
+func (s Settings) BitrateScale() float64 {
+	if s.Quality == "high" {
+		return 2
+	}
+	return 1
 }
 
 // Load reads path; a missing or broken file gives Default.

@@ -21,7 +21,7 @@ var (
 )
 
 func TestControllerBacksOffBitrateThenRung(t *testing.T) {
-	c := newController(testLadder(t), 0, 0, 0)
+	c := newController(testLadder(t), 0, 1, 0, 0)
 	c.bitrate = c.nominal(0)
 	for i := 0; i < holdAfterRung; i++ { // the start is not judged
 		c.tick(bad)
@@ -50,7 +50,7 @@ func TestControllerBacksOffBitrateThenRung(t *testing.T) {
 }
 
 func TestControllerRecoversAndBacksOffFailedRung(t *testing.T) {
-	c := newController(testLadder(t), 0, 2, 0)
+	c := newController(testLadder(t), 0, 1, 2, 0)
 	clean := func(n int) (r int) {
 		for i := 0; i < n; i++ {
 			r, _, _ = c.tick(good)
@@ -83,7 +83,7 @@ func TestControllerRecoversAndBacksOffFailedRung(t *testing.T) {
 }
 
 func TestControllerSignals(t *testing.T) {
-	c := newController(testLadder(t), 0, 0, 0)
+	c := newController(testLadder(t), 0, 1, 0, 0)
 	c.bestArrival = 8000
 	cases := []struct {
 		s    sample
@@ -104,7 +104,7 @@ func TestControllerSignals(t *testing.T) {
 }
 
 func TestControllerUserCap(t *testing.T) {
-	c := newController(testLadder(t), 12_000_000, 0, 50_000_000)
+	c := newController(testLadder(t), 12_000_000, 1, 0, 50_000_000)
 	if c.bitrate != 12_000_000 || c.nominal(0) != 12_000_000 {
 		t.Errorf("cap ignored: bitrate %d nominal %d", c.bitrate, c.nominal(0))
 	}
@@ -117,7 +117,7 @@ func TestNetworkKey(t *testing.T) {
 }
 
 func TestControllerIgnoresStallsItDidNotCause(t *testing.T) {
-	c := newController(testLadder(t), 0, 0, 0)
+	c := newController(testLadder(t), 0, 1, 0, 0)
 	c.grace = 0
 	quiet := bad
 	quiet.sentBps = 2e6 // a mostly static screen

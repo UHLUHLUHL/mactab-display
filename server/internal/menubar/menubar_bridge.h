@@ -10,3 +10,6 @@ void MBSetIcon(int state);
 int MBApprove(const char *title, const char *message, int timeoutSec);
 // Opens a URL (System Settings panes).
 void MBOpenURL(const char *url);
+// Login Items: set < 0 only reads; 0 removes, 1 adds. Returns 1 when MacTab is
+// enabled to open at login. Any thread.
+int MBLoginItem(int set);

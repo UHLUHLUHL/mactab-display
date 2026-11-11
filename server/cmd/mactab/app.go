@@ -106,7 +106,7 @@ func (a *app) open(h session.Hello, remote net.Addr) (session.Display, error) {
 
 // streamOptions are the menu's stream settings.
 func streamOptions(s settings.Settings) extend.Options {
-	o := extend.Options{FPS: s.FPS, Codec: s.Codec, Adapt: s.Adapt, ShowCursor: s.ShowCursor}
+	o := extend.Options{FPS: s.FPS, Codec: s.Codec, Adapt: s.Adapt, ShowCursor: s.ShowCursor, BitrateScale: s.BitrateScale()}
 	if s.MaxWidth > 0 {
 		o.MaxWidth, o.MaxHeight = s.MaxWidth, 1<<16
 	}
@@ -175,6 +175,8 @@ func (a *app) action(action, value string) {
 		s.Codec = value
 	case "cursor":
 		s.ShowCursor = !s.ShowCursor
+	case "quality":
+		s.Quality = value
 	}
 	old := a.set
 	changed := s != old
@@ -217,6 +219,9 @@ func (a *app) action(action, value string) {
 		menubar.OpenURL(value)
 	case "recheck":
 		a.checkPermissions(false)
+	case "login":
+		on := menubar.SetLoginItem(!menubar.LoginItem())
+		log.Printf("app: open at login %v", on)
 	case "logs":
 		if home, err := os.UserHomeDir(); err == nil {
 			menubar.OpenURL("file://" + filepath.Join(home, "Library", "Logs", "MacTab"))
@@ -296,6 +301,10 @@ func (a *app) refresh() {
 		check("HEVC", "codec", "hevc", s.Codec == "hevc"),
 		check("H.264", "codec", "h264", s.Codec == "h264"),
 	}})
+	add(menubar.Item{Title: "화질(비트레이트)", Sub: []menubar.Item{
+		check("표준 · 전력 적게", "quality", "standard", s.Quality == "standard"),
+		check("높음 · 2배(5GHz Wi‑Fi에서)", "quality", "high", s.Quality == "high"),
+	}})
 	add(check("영상에 Mac 커서 표시", "cursor", "", s.ShowCursor))
 	add(sep)
 
@@ -314,6 +323,7 @@ func (a *app) refresh() {
 	}
 	add(menubar.Item{Title: "페어링된 태블릿", Sub: tabs})
 	add(menubar.Item{Title: "연결 끊기", Action: "disconnect", Disabled: a.device == ""})
+	add(check("로그인 시 자동 실행", "login", "", menubar.LoginItem()))
 	add(menubar.Item{Title: "로그 폴더 열기", Action: "logs"})
 	add(sep, menubar.Item{Title: "MacTab 종료", Action: "quit"})
 
