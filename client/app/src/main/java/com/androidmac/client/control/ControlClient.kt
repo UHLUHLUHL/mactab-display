@@ -1,19 +1,29 @@
 package com.androidmac.client.control
 
+import com.androidmac.client.security.Identity
+import com.androidmac.client.security.Pairing
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.net.InetSocketAddress
 import java.net.Socket
 
-/** One reader and one FIFO writer, both on IO dispatchers. Close interrupts blocked IO. */
+/** TLS 1.3 (protocol v2 6.5). One reader and one FIFO writer, both on IO dispatchers. Close interrupts blocked IO. */
 class ControlClient {
-    private val socket = Socket()
+    private val plain = Socket()
+    private var socket: Socket = plain
+    /** The Mac's certificate fingerprint, known after [connect]. */
+    var macFingerprint = ""; private set
     private lateinit var reader: BufferedReader
     private lateinit var writer: BufferedWriter
     fun connect(host: String, port: Int) {
-        socket.connect(InetSocketAddress(host, port), 4000)
-        socket.tcpNoDelay = true
+        plain.connect(InetSocketAddress(host, port), 4000)
+        plain.tcpNoDelay = true
+        plain.soTimeout = 10_000 // handshake
+        val tls = Identity.wrap(plain, host, port)
+        plain.soTimeout = 0
+        macFingerprint = Pairing.fingerprint(tls.session.peerCertificates[0].encoded)
+        socket = tls
         reader = socket.getInputStream().bufferedReader(Charsets.UTF_8)
         writer = socket.getOutputStream().bufferedWriter(Charsets.UTF_8)
     }
@@ -30,5 +40,5 @@ class ControlClient {
     fun send(message: JSONObject) {
         writer.write(message.toString()); writer.newLine(); writer.flush()
     }
-    fun close() { runCatching { socket.close() } }
+    fun close() { runCatching { socket.close() }; runCatching { plain.close() } }
 }

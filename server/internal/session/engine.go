@@ -24,9 +24,26 @@ var ErrNoSession = errors.New("session: no such session")
 // Config is one tablet-mode configuration (6.3 `config`).
 type Config struct {
 	ID       uint16
+	Mode     string      // "tablet" (default when empty) or "extend"
 	Display  tablet.Rect // target display in global points
 	Rotation int         // target display rotation in degrees
 	Area     tablet.Area
+	Video    *VideoConfig // nil in tablet mode
+}
+
+// VideoConfig is the video part of an extend or mirror config (6.3).
+type VideoConfig struct {
+	Codec, Profile, Level string
+	Width, Height, FPS    int
+	Bitrate               int
+	Content               tablet.Rect // video pixels showing the screen
+}
+
+func (c Config) mode() string {
+	if c.Mode == "" {
+		return "tablet"
+	}
+	return c.Mode
 }
 
 // Engine owns the pen processor. All pen input, activation and session
@@ -88,6 +105,13 @@ func (e *Engine) Run() {
 		select {
 		case m := <-e.in:
 			now := time.Now()
+			if m.Header.MsgType == protov2.MsgTouch {
+				e.touch(m)
+				continue
+			}
+			if m.Header.MsgType == protov2.MsgInputReset && e.proc != nil && m.Header.SessionID == e.sid.Load() {
+				e.touchReset()
+			}
 			if e.proc != nil {
 				e.proc.Tick(now)
 				e.proc.Handle(m, now)
@@ -254,7 +278,39 @@ func (e *Engine) finishActivation(reset bool) {
 	a.done <- activateResult{reset: reset}
 }
 
+// TouchSink is implemented by a pen.Sink that also posts finger input (protocol 4.6).
+type TouchSink interface {
+	Touch(protov2.Touch)
+	TouchReset()
+}
+
+// touch posts a finger step of the current session and config. A release (up, cancel,
+// scroll end) applies even under another config so nothing stays pressed (like 4.5).
+func (e *Engine) touch(m protov2.Message) {
+	ts, ok := e.sink.(TouchSink)
+	if !ok || e.proc == nil || m.Header.SessionID != e.sid.Load() {
+		return
+	}
+	t := m.Touch
+	release := t.Action == protov2.TouchLeftUp || t.Action == protov2.TouchCancel ||
+		(t.Action == protov2.TouchScroll && t.Phase == protov2.ScrollEnded)
+	if m.Header.ConfigID != e.proc.ConfigID() || e.proc.ConfigID() == 0 {
+		if release {
+			ts.TouchReset()
+		}
+		return
+	}
+	ts.Touch(t)
+}
+
+func (e *Engine) touchReset() {
+	if ts, ok := e.sink.(TouchSink); ok {
+		ts.TouchReset()
+	}
+}
+
 func (e *Engine) endSession() {
+	e.touchReset()
 	if e.proc != nil {
 		e.proc.ReleaseAll()
 	}

@@ -50,6 +50,26 @@ object InputPacket {
     }
 
     fun reset(session: Long, config: Int) = header(4, 12, session, config).array()
+
+    // Touch (§4.6): one finger gesture step the Mac posts as mouse or scroll events.
+    const val TOUCH_LEFT_DOWN = 1
+    const val TOUCH_LEFT_DRAG = 2
+    const val TOUCH_LEFT_UP = 3
+    const val TOUCH_RIGHT_CLICK = 4
+    const val TOUCH_SCROLL = 5
+    const val TOUCH_CANCEL = 6
+    const val SCROLL_BEGAN = 1
+    const val SCROLL_CHANGED = 2
+    const val SCROLL_ENDED = 3
+
+    fun touch(session: Long, config: Int, action: Int, timeUs: Long, x: Float, y: Float,
+              dx: Float = 0f, dy: Float = 0f, phase: Int = 0): ByteArray {
+        require(action in 1..6 && phase in 0..3)
+        return header(3, 40, session, config).apply {
+            put(action.toByte()).put(0).put(phase.toByte()).put(0).putLong(timeUs)
+            putFloat(x).putFloat(y).putFloat(dx).putFloat(dy)
+        }.array()
+    }
     fun ping(session: Long, config: Int, timeUs: Long) =
         header(0x10, 20, session, config).putLong(timeUs).array()
 }

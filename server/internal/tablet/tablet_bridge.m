@@ -55,7 +55,7 @@ void MTPostProximity(bool enter, int tool) {
 }
 
 void MTPostPoint(int kind, double x, double y, double pressure,
-                 double tiltX, double tiltY, uint32_t buttons, int tool) {
+                 double tiltX, double tiltY, uint32_t buttons, int tool, int clicks) {
     CGEventType type;
     switch (kind) {
     case 1: type = kCGEventLeftMouseDown; break;
@@ -70,7 +70,7 @@ void MTPostPoint(int kind, double x, double y, double pressure,
     if (!e) return;
     CGEventSetIntegerValueField(e, kCGMouseEventSubtype, kCGEventMouseSubtypeTabletPoint);
     if (kind != 0) {
-        CGEventSetIntegerValueField(e, kCGMouseEventClickState, 1);
+        CGEventSetIntegerValueField(e, kCGMouseEventClickState, clicks);
     }
     CGEventSetDoubleValueField(e, kCGMouseEventPressure, pressure);
     CGEventSetIntegerValueField(e, kCGTabletEventPointX, (int64_t)llround(x));
@@ -81,6 +81,42 @@ void MTPostPoint(int kind, double x, double y, double pressure,
     CGEventSetDoubleValueField(e, kCGTabletEventTiltX, tiltX);
     CGEventSetDoubleValueField(e, kCGTabletEventTiltY, tiltY);
     CGEventSetIntegerValueField(e, kCGTabletEventDeviceID, MTDeviceFor(tool));
+    CGEventPost(kCGHIDEventTap, e);
+    CFRelease(e);
+}
+
+void MTPostMouse(int kind, double x, double y, int clicks) {
+    CGEventType type;
+    CGMouseButton button = kCGMouseButtonLeft;
+    switch (kind) {
+    case 1: type = kCGEventLeftMouseDown; break;
+    case 2: type = kCGEventLeftMouseDragged; break;
+    case 3: type = kCGEventLeftMouseUp; break;
+    case 4: type = kCGEventRightMouseDown; button = kCGMouseButtonRight; break;
+    case 5: type = kCGEventRightMouseUp; button = kCGMouseButtonRight; break;
+    default: type = kCGEventMouseMoved; break;
+    }
+    CGEventRef e = CGEventCreateMouseEvent(NULL, type, CGPointMake(x, y), button);
+    if (!e) return;
+    if (kind != 0) CGEventSetIntegerValueField(e, kCGMouseEventClickState, clicks);
+    CGEventPost(kCGHIDEventTap, e);
+    CFRelease(e);
+}
+
+void MTPostScroll(double dx, double dy, int phase) {
+    // Pixel units with a gesture phase, like a trackpad: apps scroll smoothly and the
+    // scroll goes to the view under the pointer. Wheel 1 is vertical, 2 horizontal.
+    CGEventRef e = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitPixel, 2,
+                                                  (int32_t)lround(dy), (int32_t)lround(dx), 0);
+    if (!e) return;
+    CGEventSetIntegerValueField(e, kCGScrollWheelEventIsContinuous, 1);
+    CGEventSetDoubleValueField(e, kCGScrollWheelEventPointDeltaAxis1, dy);
+    CGEventSetDoubleValueField(e, kCGScrollWheelEventPointDeltaAxis2, dx);
+    CGEventSetDoubleValueField(e, kCGScrollWheelEventFixedPtDeltaAxis1, dy);
+    CGEventSetDoubleValueField(e, kCGScrollWheelEventFixedPtDeltaAxis2, dx);
+    // kCGScrollPhaseBegan 1, Changed 2, Ended 4.
+    int64_t ph = phase == 1 ? kCGScrollPhaseBegan : phase == 3 ? kCGScrollPhaseEnded : kCGScrollPhaseChanged;
+    CGEventSetIntegerValueField(e, kCGScrollWheelEventScrollPhase, ph);
     CGEventPost(kCGHIDEventTap, e);
     CFRelease(e);
 }

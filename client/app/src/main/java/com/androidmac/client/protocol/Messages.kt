@@ -61,7 +61,7 @@ data class DisplayConfig(
     }
 }
 
-data class SessionInfo(val id: Long, val inputTcp: Int, val inputUdp: Int, val config: DisplayConfig) {
+class SessionInfo(val id: Long, val inputTcp: Int, val inputUdp: Int, val inputToken: ByteArray, val config: DisplayConfig) {
     companion object {
         fun parse(o: JSONObject): SessionInfo {
             require(o.getString("type") == "session") { "v2 session expected" }
@@ -69,7 +69,9 @@ data class SessionInfo(val id: Long, val inputTcp: Int, val inputUdp: Int, val c
             val ports = o.getJSONObject("inputPorts")
             val tcp = ports.getInt("tcp"); val udp = ports.getInt("udp")
             require(tcp in 1..65535 && udp in 1..65535)
-            return SessionInfo(id, tcp, udp, DisplayConfig.parse(o))
+            val token = android.util.Base64.decode(o.getString("inputToken"), android.util.Base64.DEFAULT)
+            require(token.size == 16) { "input token" }
+            return SessionInfo(id, tcp, udp, token, DisplayConfig.parse(o))
         }
     }
 }

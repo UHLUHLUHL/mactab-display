@@ -1,6 +1,11 @@
 package tablet
 
-import "github.com/luke/android-mac/server/internal/protov2"
+import (
+	"math"
+	"time"
+
+	"github.com/luke/android-mac/server/internal/protov2"
+)
 
 // PointKind is the kind of tablet pointer event to post.
 type PointKind int
@@ -20,13 +25,53 @@ type Point struct {
 	TiltX, TiltY float64 // −1..1
 	Buttons      uint32  // tablet button mask: bit0 tip, bit1 lower, bit2 upper
 	Tool         byte    // protov2.ToolPen or protov2.ToolEraser
+	Clicks       int     // click count of a down/drag/up: 2 for the second tap of a double click
 }
+
+// MouseKind is a plain (finger) mouse event.
+type MouseKind int
+
+const (
+	MouseMove MouseKind = iota
+	MouseLeftDown
+	MouseLeftDrag
+	MouseLeftUp
+	MouseRightDown
+	MouseRightUp
+)
 
 // Poster posts tablet events to the OS. The CoreGraphics implementation
 // is CGPoster; tests use a recorder.
 type Poster interface {
 	Proximity(enter bool, tool byte)
 	Point(p Point)
+	Mouse(kind MouseKind, x, y float64, clicks int)
+	// Scroll posts a continuous (trackpad-like) scroll in points; phase is protov2.Scroll*.
+	Scroll(dx, dy float64, phase byte)
+}
+
+// Double clicks: macOS counts clicks from the posted click state, so the sink has to.
+// The interval is the system default (NSEvent.doubleClickInterval, 0.5 s); the distance
+// allows for a pen or finger landing a little apart the second time.
+const (
+	multiClickTime     = 500 * time.Millisecond
+	multiClickDistance = 8.0 // points
+)
+
+type clickCounter struct {
+	at     time.Time
+	x, y   float64
+	clicks int
+}
+
+func (c *clickCounter) down(now time.Time, x, y float64) int {
+	if c.clicks > 0 && now.Sub(c.at) <= multiClickTime && math.Hypot(x-c.x, y-c.y) <= multiClickDistance {
+		c.clicks++
+	} else {
+		c.clicks = 1
+	}
+	c.at, c.x, c.y = now, x, y
+	return c.clicks
 }
 
 // Sink implements pen.Sink by converting samples and posting tablet
@@ -41,11 +86,19 @@ type Sink struct {
 	buttons byte // protov2 button bits of the last state
 	x, y    float64
 	havePos bool
+	clicks  clickCounter
+	now     func() time.Time
+
+	finger    bool // a finger holds the left button
+	fingerX   float64
+	fingerY   float64
+	fingerN   int  // click count of the finger press
+	scrolling bool // a finger scroll began and has not ended
 }
 
 // NewSink returns a sink that maps input onto mapper.Display.
 func NewSink(post Poster, mapper Mapper, curve PressureCurve) *Sink {
-	return &Sink{post: post, mapper: mapper, curve: curve}
+	return &Sink{post: post, mapper: mapper, curve: curve, now: time.Now}
 }
 
 // SetMapper changes the target display or area, e.g. after configure.
@@ -140,7 +193,10 @@ func (k *Sink) point(kind PointKind, s protov2.PenSample) {
 		return // nothing sensible to post yet
 	}
 	contact := kind == PointDown || kind == PointDrag
-	p := Point{Kind: kind, X: k.x, Y: k.y, Tool: k.tool}
+	p := Point{Kind: kind, X: k.x, Y: k.y, Tool: k.tool, Clicks: k.clicks.clicks}
+	if kind == PointDown {
+		p.Clicks = k.clicks.down(k.now(), k.x, k.y)
+	}
 	if p.Tool == 0 {
 		p.Tool = protov2.ToolPen
 	}

@@ -69,6 +69,9 @@ func (p *Processor) StrokeActive() bool { return p.active }
 // SetConfig switches to a new configId after the switch handshake.
 func (p *Processor) SetConfig(configID uint16) { p.configID = configID }
 
+// ConfigID is the active config, 0 before the first activation.
+func (p *Processor) ConfigID() uint16 { return p.configID }
+
 // Handle processes one decoded input message.
 func (p *Processor) Handle(m protov2.Message, now time.Time) {
 	if m.Header.SessionID != p.sessionID {

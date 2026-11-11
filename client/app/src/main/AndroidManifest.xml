@@ -11,6 +11,7 @@
         android:label="MacTab"
         android:supportsRtl="true"
         android:theme="@style/Theme.AppCompat.NoActionBar">
+        <activity android:name=".SettingsActivity" android:exported="false" android:label="설정" />
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -24,8 +25,8 @@
         <activity
             android:name=".DisplayActivity"
             android:exported="false"
-            android:screenOrientation="landscape"
-            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:screenOrientation="fullUser"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
             android:theme="@style/Theme.AppCompat.NoActionBar" />
 
     </application>

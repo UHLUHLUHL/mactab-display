@@ -19,7 +19,15 @@ func (CGPoster) Proximity(enter bool, tool byte) {
 
 func (CGPoster) Point(p Point) {
 	C.MTPostPoint(C.int(p.Kind), C.double(p.X), C.double(p.Y), C.double(p.Pressure),
-		C.double(p.TiltX), C.double(p.TiltY), C.uint32_t(p.Buttons), C.int(p.Tool))
+		C.double(p.TiltX), C.double(p.TiltY), C.uint32_t(p.Buttons), C.int(p.Tool), C.int(max(1, p.Clicks)))
+}
+
+func (CGPoster) Mouse(kind MouseKind, x, y float64, clicks int) {
+	C.MTPostMouse(C.int(kind), C.double(x), C.double(y), C.int(clicks))
+}
+
+func (CGPoster) Scroll(dx, dy float64, phase byte) {
+	C.MTPostScroll(C.double(dx), C.double(dy), C.int(phase))
 }
 
 // AccessibilityTrusted reports whether this process may post events.

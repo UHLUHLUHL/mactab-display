@@ -5,6 +5,7 @@ import android.media.MediaCodec
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
+import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.Surface
@@ -30,6 +31,10 @@ class DisplaySession(private val context: Context, private val listener: Listene
         fun status(text: String)
         fun failed(message: String)
         fun panelRate(): Float
+        /** Shows the pairing [code] and returns whether the user confirmed it matches the Mac's. */
+        suspend fun confirmPairing(code: String): Boolean
+        /** Once a second while video runs. */
+        fun info(info: com.androidmac.client.ui.LinkInfo)
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val control = ControlClient()
@@ -45,8 +50,21 @@ class DisplaySession(private val context: Context, private val listener: Listene
     private var pending: DisplayConfig? = null
     private var preparing = false
     private val gate = InputGate()
+    private val trusted = com.androidmac.client.security.TrustedMacs(context)
+    private val tabNonce = com.androidmac.client.security.Pairing.nonce()
+    private var macTrusted = false
+    private var pairedNow = false
     private var wifiLock: WifiManager.WifiLock? = null
     private var active = false
+    /** The tablet's orientation, and what the Mac's monitor was last told (it starts landscape). */
+    private var wantPortrait = false
+    private var macPortrait = false
+    fun setOrientation(portrait: Boolean) { wantPortrait = portrait; syncOrientation() }
+    private fun syncOrientation() {
+        if (closed || session == null || !active || wantPortrait == macPortrait) return
+        macPortrait = wantPortrait
+        sendControl(JSONObject().put("type", "orientation").put("portrait", wantPortrait))
+    }
     @Volatile private var closed = false
     private var lastHeartbeatUs = 0L
     @Volatile private var lastKeyRequestUs = 0L
@@ -55,21 +73,34 @@ class DisplaySession(private val context: Context, private val listener: Listene
     @Volatile private var lostPackets = 0L
     private var packetHigh: Long? = null
     private val packetMissing = LinkedHashSet<Long>()
-    private var offsetUs: Long? = null
+    @Volatile private var offsetUs: Long? = null
+    /** Mac capture → frame assembled, in µs on the Mac clock (needs the clock offset). */
+    private val arrivalLatency = com.androidmac.client.video.LatencyWindow()
     private var uncertaintyUs: Long? = null
+    private var lastRttUs: Long? = null
     private val clockSamples = ArrayDeque<Triple<Long, Long, Long>>()
     private val outstandingPings = LinkedHashSet<Long>()
 
     val pen = PenInput(::sendInput, { if (pending != null && !preparing) preparePending() },
         { ms, f -> scope.launch { delay(ms); f() } })
+    val finger = com.androidmac.client.input.FingerInput(::sendInput,
+        android.view.ViewConfiguration.get(context).scaledTouchSlop.toFloat(), pen::nearAt,
+        { ms, f -> scope.launch { delay(ms); f() } })
 
-    fun start(host: String, port: Int) {
+    private val fingerAllowed = com.androidmac.client.ClientSettings(context).fingerGestures
+    private var macName = ""
+
+    /** [name] is the Mac's mDNS name, kept with its fingerprint when pairing. */
+    fun start(host: String, port: Int, name: String = "") {
+        macName = name.ifEmpty { host }
         scope.launch {
             try {
                 listener.status("맥에서 연결을 승인해 주세요")
                 val address = withContext(Dispatchers.IO) { InetAddress.getByName(host) }
                 val receiver = withContext(Dispatchers.IO) { UdpReceiver() }; video = receiver
                 withContext(Dispatchers.IO) { control.connect(host, port) }
+                macTrusted = trusted.contains(control.macFingerprint)
+                listener.status(if (macTrusted) "연결 중" else "페어링 중 · 맥과 태블릿에 같은 코드가 보이는지 확인해 주세요")
                 scope.launch(Dispatchers.IO) { try { for (m in controlQueue) control.send(m) } catch (e: Exception) { fail(e) } }
                 val panel = listener.panel()
                 val hello = withContext(Dispatchers.Default) { hello(receiver.port, panel) }
@@ -90,7 +121,9 @@ class DisplaySession(private val context: Context, private val listener: Listene
             it.supportsSource(InputDevice.SOURCE_STYLUS)
         }.toList()
         fun hasAxis(axis: Int) = devices.any { it.getMotionRange(axis, InputDevice.SOURCE_STYLUS) != null }
+        val commit = android.util.Base64.encodeToString(com.androidmac.client.security.Pairing.commit(tabNonce), android.util.Base64.NO_WRAP)
         return JSONObject().put("type", "hello").put("proto", 2).put("device", Build.MODEL).put("app", "0.1.0")
+            .put("pairCommit", commit).put("pairRequest", !macTrusted)
             .put("panel", panel).put("decoders", CodecCatalog.hello()).put("videoPort", port)
             .put("input", JSONObject().put("stylus", devices.isNotEmpty()).put("pressure", hasAxis(MotionEvent.AXIS_PRESSURE))
                 .put("tilt", hasAxis(MotionEvent.AXIS_TILT)).put("hover", hasAxis(MotionEvent.AXIS_DISTANCE))
@@ -99,11 +132,31 @@ class DisplaySession(private val context: Context, private val listener: Listene
 
     private suspend fun handle(m: JSONObject, host: String, address: InetAddress) {
         when (m.optString("type")) {
+            "pair" -> {
+                val macNonce = android.util.Base64.decode(m.getString("nonce"), android.util.Base64.DEFAULT)
+                sendControl(JSONObject().put("type", "pairReveal")
+                    .put("nonce", android.util.Base64.encodeToString(tabNonce, android.util.Base64.NO_WRAP)))
+                val code = withContext(Dispatchers.Default) {
+                    com.androidmac.client.security.Pairing.code(control.macFingerprint,
+                        com.androidmac.client.security.Identity.fingerprint, macNonce, tabNonce)
+                }
+                // Not awaited here: a refusal from the Mac must still be read while the dialog is open.
+                scope.launch {
+                    val ok = listener.confirmPairing(code)
+                    sendControl(JSONObject().put("type", "pairConfirm").put("accept", ok))
+                    if (ok) listener.status("맥에서 같은 코드를 승인해 주세요") else fail(IllegalStateException("페어링을 취소했습니다"))
+                }
+            }
+            "paired" -> {
+                trusted.add(control.macFingerprint, macName); pairedNow = true
+            }
             "session" -> {
                 check(session == null) { "중복 세션" }
+                // A Mac this tablet never paired with must not get pen input or show a screen.
+                check(macTrusted || pairedNow) { "페어링되지 않은 맥입니다" }
                 val s = SessionInfo.parse(m); session = s
-                pen.sessionId = s.id
-                withContext(Dispatchers.IO) { input.connect(host, s.inputTcp) }
+                pen.sessionId = s.id; finger.sessionId = s.id
+                withContext(Dispatchers.IO) { input.connect(host, s.inputTcp, s.inputToken) }
                 scope.launch(Dispatchers.IO) { try { for (bytes in inputQueue) input.send(bytes) } catch (e: Exception) { fail(e) } }
                 acquireWifiLock()
                 scope.launch(Dispatchers.IO) {
@@ -126,7 +179,7 @@ class DisplaySession(private val context: Context, private val listener: Listene
                 val c = config ?: error("ready 이전에 active를 받았습니다")
                 check(m.getInt("configId") == c.id && !active) { "구성 번호가 맞지 않는 active" }
                 if (m.optBoolean("inputReset", false)) pen.clearLocal()
-                active = true; gate.activate(c.id); syncInput()
+                active = true; gate.activate(c.id); syncInput(); syncOrientation()
                 if (c.hasVideo) requestKeyframe("initial_idr")
             }
             "heartbeat" -> lastHeartbeatUs = UptimeClock.nowUs()
@@ -145,11 +198,12 @@ class DisplaySession(private val context: Context, private val listener: Listene
         val c = pending ?: return
         if (preparing) return
         preparing = true; pending = null; active = false
+        finger.cancel(); finger.enabled = false
         pen.pause(); gate.prepare(c.id, c.hasVideo)
         scope.launch {
             try {
                 assembler = null; decoder?.stopAndWait(); decoder = null
-                config = c; pen.configId = c.id
+                config = c; pen.configId = c.id; finger.configId = c.id
                 val surface = listener.prepare(c)
                 if (c.hasVideo) {
                     val d = VideoDecoder(c, surface, {
@@ -158,7 +212,9 @@ class DisplaySession(private val context: Context, private val listener: Listene
                     decoder = d
                     d.start()
                     assembler = FrameAssembler(session!!.id, c.id, {
-                        receivedFrames++; d.submit(it)
+                        receivedFrames++
+                        offsetUs?.let { off -> arrivalLatency.add(it.readyUs + off - it.captureTimeUs) }
+                        d.submit(it)
                     }, ::requestKeyframe)
                 }
                 sendControl(JSONObject().put("type", "ready").put("configId", c.id).put("lastStateSeq", pen.lastStateSeq))
@@ -175,6 +231,7 @@ class DisplaySession(private val context: Context, private val listener: Listene
     private fun syncInput() {
         val wasEnabled = pen.enabled
         pen.enabled = gate.enabled
+        finger.enabled = gate.enabled && fingerAllowed
         if (pen.enabled && !wasEnabled) listener.status(if (config?.hasVideo == true) "화면 연결됨" else "펜 타블렛 · 맥 화면을 보며 그리세요")
     }
     private fun sendInput(bytes: ByteArray) {
@@ -184,6 +241,7 @@ class DisplaySession(private val context: Context, private val listener: Listene
         if (!closed && controlQueue.trySend(m).isFailure) fail(IllegalStateException("제어 전송 대기열이 가득 찼습니다"))
     }
     @Synchronized private fun requestKeyframe(reason: String) {
+        if (reason != "waiting_idr") Log.i("MacTab", "video recovery: $reason ${assembler?.lastMiss ?: ""}")
         val c = config ?: return
         if (!c.hasVideo || closed) return
         val now = UptimeClock.nowUs()
@@ -223,14 +281,26 @@ class DisplaySession(private val context: Context, private val listener: Listene
                 .put("panelHz", listener.panelRate()).put("thermalStatus", context.getSystemService(PowerManager::class.java).currentThermalStatus)
                 .put("wifiLowLatencyLockHeld", wifiLock?.isHeld == true).put("apiLevel", Build.VERSION.SDK_INT)
             offsetUs?.let { stats.put("clockOffsetUs", it).put("clockUncertaintyUs", uncertaintyUs) }
+            val arrival = arrivalLatency.take()
+            arrival?.let { stats.put("arrivalP50Us", it.p50).put("arrivalP95Us", it.p95).put("arrivalMaxUs", it.max) }
+            val decode = d?.decodeLatency?.take()
+            decode?.let { stats.put("decodeP50Us", it.p50).put("decodeP95Us", it.p95) }
             sendControl(stats)
-            if (gate.enabled && config?.hasVideo == true) listener.status("${config!!.width}×${config!!.height} · ${config!!.fps}fps 요청 · 표시 ${stats.getDouble("displayFps").toInt()}fps · 패널 ${listener.panelRate().toInt()}Hz")
+            val c = config
+            if (gate.enabled && c?.hasVideo == true) listener.info(com.androidmac.client.ui.LinkInfo(
+                stream = "${c.codec.uppercase()} ${c.width}×${c.height} · ${c.fps}fps 요청",
+                receiveFps = stats.getDouble("receiveFps"), displayFps = stats.getDouble("displayFps"), panelHz = listener.panelRate(),
+                rttMs = lastRttUs?.let { it / 1000.0 }, arrivalP50Ms = arrival?.let { it.p50 / 1000.0 },
+                arrivalP95Ms = arrival?.let { it.p95 / 1000.0 }, decodeP50Ms = decode?.let { it.p50 / 1000.0 },
+                lostPackets = lostPackets, lateFrames = assembler?.lostFrames ?: 0L,
+                thermal = stats.getInt("thermalStatus")))
             prevRx = receivedFrames; prevDecoded = decoded; prevRendered = rendered; previousUs = now
             if (active && assembler?.waitingForIdr == true) requestKeyframe("waiting_idr")
         }
     }
-    private fun startClock(address: InetAddress, s: SessionInfo) {
-        val socket = DatagramSocket().apply { connect(address, s.inputUdp) }; ping = socket
+    private suspend fun startClock(address: InetAddress, s: SessionInfo) {
+        // connect() on a DatagramSocket is network I/O; on the main thread StrictMode throws.
+        val socket = withContext(Dispatchers.IO) { DatagramSocket().apply { connect(address, s.inputUdp) } }; ping = socket
         scope.launch(Dispatchers.IO) {
             try {
                 val bytes = ByteArray(64); val datagram = DatagramPacket(bytes, bytes.size)
@@ -245,6 +315,7 @@ class DisplaySession(private val context: Context, private val listener: Listene
                         if (outstandingPings.remove(t1)) {
                             val rtt = (t4 - t1) - (t3 - t2)
                             if (rtt >= 0 && t3 >= t2) {
+                                lastRttUs = rtt
                                 clockSamples.add(Triple(t4, rtt, ((t2 - t1) + (t3 - t4)) / 2))
                                 while (clockSamples.isNotEmpty() && t4 - clockSamples.first().first > 30_000_000) clockSamples.removeFirst()
                                 val best = clockSamples.minBy { it.second }; offsetUs = best.third; uncertaintyUs = best.second / 2
@@ -273,12 +344,14 @@ class DisplaySession(private val context: Context, private val listener: Listene
     }
     private fun fail(t: Throwable) {
         if (t is CancellationException || closed) return
+        Log.w("MacTab", "session failed", t)
         scope.launch { if (!closed) { listener.failed(t.message ?: "연결 오류"); close() } }
     }
     fun close() {
         if (closed) return
         // The normal exit gives the FIFO reset a bounded chance to reach the peer. Closing control
         // is the final release mechanism if the input socket is blocked.
+        finger.cancel(); finger.enabled = false
         pen.reset(); gate.close(); closed = true
         inputQueue.close(); controlQueue.close()
         decoder?.stop(); decoder = null; assembler = null

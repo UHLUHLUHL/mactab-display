@@ -20,13 +20,16 @@ class VideoDecoder(
     private val handler = Handler(thread.looper)
     private var codec: MediaCodec? = null
     private val buffers = ArrayDeque<Int>()
-    private data class Entry(val bytes: ByteArray, val pts: Long, val flags: Int)
+    private data class Entry(val bytes: ByteArray, val pts: Long, val flags: Int, val queuedNs: Long = System.nanoTime())
     private val queue = ArrayDeque<Entry>()
     private val pendingPosts = AtomicInteger()
     @Volatile private var closed = false
     @Volatile var queueDepth = 0; private set
     @Volatile var decodedFrames = 0L; private set
     @Volatile var renderedFrames = 0L; private set
+    /** Frame queued for the codec → decoder output, in µs. */
+    val decodeLatency = LatencyWindow()
+    private val submittedNs = HashMap<Long, Long>() // pts → queue time, handler thread only
     private var needsIdr = true
     private var csdSent = false
     private var lastPts = 0L
@@ -41,6 +44,7 @@ class VideoDecoder(
     private fun createCodec() {
         val info = CodecCatalog.choose(config)
         val mc = MediaCodec.createByCodecName(info.name)
+        android.util.Log.i("MacTab", "decoder ${info.name} for ${config.codec} ${config.width}×${config.height}@${config.fps}")
         codec = mc
         mc.setCallback(object : MediaCodec.Callback() {
             override fun onInputBufferAvailable(c: MediaCodec, index: Int) {
@@ -51,7 +55,11 @@ class VideoDecoder(
                 if (closed || c !== codec) return
                 runCatching {
                     val render = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0
-                    if (render) decodedFrames++
+                    if (render) {
+                        decodedFrames++
+                        val now = System.nanoTime()
+                        submittedNs.remove(info.presentationTimeUs)?.let { decodeLatency.add((now - it) / 1000) }
+                    }
                     if (render) c.releaseOutputBuffer(index, System.nanoTime()) else c.releaseOutputBuffer(index, false)
                 }.onFailure(onFailure)
             }
@@ -66,7 +74,9 @@ class VideoDecoder(
     }
     fun submit(frame: EncodedFrame) {
         if (closed) return
-        if (pendingPosts.incrementAndGet() > 4) {
+        // The assembler releases up to its whole window (16 frames) at once after a late frame, so
+        // only a count beyond that means this thread is stalled rather than handed a burst.
+        if (pendingPosts.incrementAndGet() > MAX_PENDING_POSTS) {
             pendingPosts.decrementAndGet()
             synchronized(this) {
                 if (!recoveryPosted) { recoveryPosted = true; handler.post { restart("decoder_backlog"); synchronized(this) { recoveryPosted = false } } }
@@ -79,7 +89,9 @@ class VideoDecoder(
         }
     }
     private fun enqueue(frame: EncodedFrame) {
-        if (queue.count { it.flags == 0 } >= 3) { restart("decoder_queue"); return }
+        // Age, not length: a burst may briefly wait for input buffers; only a codec that keeps
+        // falling behind makes the oldest frame old.
+        queue.firstOrNull { it.flags == 0 }?.let { if (System.nanoTime() - it.queuedNs > MAX_QUEUE_AGE_NS) { restart("decoder_queue"); return } }
         if (needsIdr && frame.frameType != 1) return
         val hevc = config.codec == "hevc"
         val nals = AnnexB.split(frame.data)
@@ -94,6 +106,8 @@ class VideoDecoder(
         needsIdr = false
         lastPts = maxOf(lastPts + 1, frame.captureTimeUs)
         queue.add(Entry(join(picture), lastPts, 0))
+        submittedNs[lastPts] = System.nanoTime()
+        if (submittedNs.size > 64) submittedNs.clear()
         feed()
     }
     private fun join(parts: List<ByteArray>) = ByteArrayOutputStream().apply { parts.forEach { write(it) } }.toByteArray()
@@ -120,6 +134,10 @@ class VideoDecoder(
         val old = codec; codec = null
         runCatching { old?.stop() }; runCatching { old?.release() }
         buffers.clear(); queue.clear(); queueDepth = 0
+    }
+    private companion object {
+        const val MAX_PENDING_POSTS = 24
+        const val MAX_QUEUE_AGE_NS = 50_000_000L
     }
     suspend fun stopAndWait() { stop(); stopped.await() }
     fun stop() {

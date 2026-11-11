@@ -1,0 +1,93 @@
+// Package menubar is MacTab's menu bar item: status, settings menus and the
+// pairing alert. Run must be called on the main thread (the main goroutine
+// with runtime.LockOSThread in init).
+package menubar
+
+/*
+#cgo CFLAGS: -x objective-c -fobjc-arc -mmacosx-version-min=14.0
+#cgo LDFLAGS: -framework AppKit -framework Foundation
+#include <stdlib.h>
+#include "menubar_bridge.h"
+*/
+import "C"
+
+import (
+	"encoding/json"
+	"sync"
+	"unsafe"
+)
+
+// Item is one menu entry. Action and Value are passed back to the handler.
+type Item struct {
+	Title     string `json:"title,omitempty"`
+	Action    string `json:"action,omitempty"`
+	Value     string `json:"value,omitempty"`
+	Checked   bool   `json:"checked,omitempty"`
+	Disabled  bool   `json:"disabled,omitempty"`
+	Separator bool   `json:"separator,omitempty"`
+	Sub       []Item `json:"sub,omitempty"`
+}
+
+// Icon states.
+const (
+	IconIdle = iota
+	IconConnected
+	IconAttention
+)
+
+var (
+	mu      sync.Mutex
+	handler func(action, value string)
+	ready   = make(chan struct{})
+)
+
+// Run shows the item and runs the application; it does not return. onReady
+// runs (on its own goroutine) once the item exists.
+func Run(onAction func(action, value string), onReady func()) {
+	mu.Lock()
+	handler = onAction
+	mu.Unlock()
+	go func() { <-ready; onReady() }()
+	C.MBRun()
+}
+
+//export mbReady
+func mbReady() { close(ready) }
+
+//export mbAction
+func mbAction(action, value *C.char) {
+	mu.Lock()
+	h := handler
+	mu.Unlock()
+	if h != nil {
+		a, v := C.GoString(action), C.GoString(value)
+		go h(a, v) // off the main thread: handlers may block (Approve)
+	}
+}
+
+// SetMenu replaces the menu.
+func SetMenu(items []Item) {
+	b, _ := json.Marshal(items)
+	cs := C.CString(string(b))
+	defer C.free(unsafe.Pointer(cs))
+	C.MBSetMenu(cs)
+}
+
+// SetIcon changes the status symbol.
+func SetIcon(state int) { C.MBSetIcon(C.int(state)) }
+
+// Approve shows a modal alert with 승인/거부 and returns true for 승인. A
+// timeout counts as refusal. It must not be called on the main thread.
+func Approve(title, message string, timeoutSec int) bool {
+	t, m := C.CString(title), C.CString(message)
+	defer C.free(unsafe.Pointer(t))
+	defer C.free(unsafe.Pointer(m))
+	return C.MBApprove(t, m, C.int(timeoutSec)) != 0
+}
+
+// OpenURL opens url with the default handler.
+func OpenURL(url string) {
+	u := C.CString(url)
+	defer C.free(unsafe.Pointer(u))
+	C.MBOpenURL(u)
+}

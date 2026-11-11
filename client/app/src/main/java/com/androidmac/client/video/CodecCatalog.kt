@@ -11,12 +11,15 @@ object CodecCatalog {
     fun mime(codec: String) = if (codec == "hevc") "video/hevc" else "video/avc"
     private fun decoders(codec: String) = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter {
         !it.isEncoder && it.isHardwareAccelerated && it.supportedTypes.any { t -> t.equals(mime(codec), true) }
-    }
+    }.sortedByDescending { it.name.contains("low_latency") } // Qualcomm's low-latency variant first (stable sort)
+    // HEVC decoders may report High-tier constants (HEVCHighTierLevel62); a High-tier level
+    // includes the Main-tier stream of the same level, which is what the Mac sends.
     private fun levelName(codec: String, level: Int): String {
-        val prefix = if (codec == "hevc") "HEVCMainTierLevel" else "AVCLevel"
-        val name = MediaCodecInfo.CodecProfileLevel::class.java.fields.firstOrNull {
-            it.name.startsWith(prefix) && it.getInt(null) == level
-        }?.name?.removePrefix(prefix) ?: return "0.0"
+        val prefixes = if (codec == "hevc") listOf("HEVCMainTierLevel", "HEVCHighTierLevel") else listOf("AVCLevel")
+        val field = MediaCodecInfo.CodecProfileLevel::class.java.fields.firstOrNull { f ->
+            prefixes.any { f.name.startsWith(it) } && f.getInt(null) == level
+        } ?: return "0.0"
+        val name = prefixes.fold(field.name) { n, prefix -> n.removePrefix(prefix) }
         return when { name == "1b" -> "1.1"; name.length == 1 -> "$name.0"; else -> "${name[0]}.${name.substring(1)}" }
     }
     fun hello(): JSONArray = JSONArray().apply {
@@ -50,5 +53,7 @@ object CodecCatalog {
         setInteger(MediaFormat.KEY_COLOR_RANGE, if (c.colorRange == "full") MediaFormat.COLOR_RANGE_FULL else MediaFormat.COLOR_RANGE_LIMITED)
         if (info.getCapabilitiesForType(mime(c.codec)).isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency))
             setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        // Qualcomm: output each frame as soon as it is decoded. Other decoders ignore the key.
+        setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
     }
 }

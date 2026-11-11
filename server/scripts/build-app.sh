@@ -1,0 +1,32 @@
+#!/bin/bash
+# Builds MacTab.app (menu bar app) into server/build/. Ad-hoc signed: on first
+# launch, macOS asks for Screen Recording, and Accessibility must be allowed in
+# System Settings → Privacy & Security for pen and touch input.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+OUT=build/MacTab.app
+VERSION=${VERSION:-0.1.0}
+rm -rf "$OUT"
+mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
+go build -trimpath -o "$OUT/Contents/MacOS/MacTab" ./cmd/mactab
+cat > "$OUT/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>MacTab</string>
+  <key>CFBundleDisplayName</key><string>MacTab</string>
+  <key>CFBundleIdentifier</key><string>com.androidmac.mactab</string>
+  <key>CFBundleExecutable</key><string>MacTab</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+  <key>CFBundleVersion</key><string>${VERSION}</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>같은 네트워크의 Galaxy Tab과 연결해 화면과 펜 입력을 주고받습니다.</string>
+  <key>NSBonjourServices</key><array><string>_androidmac._tcp</string></array>
+</dict>
+</plist>
+PLIST
+codesign --force --sign - "$OUT"
+echo "built $OUT"

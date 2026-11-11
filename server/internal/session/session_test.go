@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -86,10 +87,10 @@ func newRig(t *testing.T, mod func(*Server)) *rig {
 	if r.inLn, err = net.Listen("tcp", "127.0.0.1:0"); err != nil {
 		t.Fatal(err)
 	}
-	go ServeInputTCP(r.inLn, r.engine.Deliver)
+	go ServeInputTCP(r.inLn, func(tok []byte) bool { return r.srv.InputAuthorized(tok) }, r.engine.Deliver)
 	r.srv = &Server{
 		Engine:       r.engine,
-		Approve:      func(Hello, net.Addr) bool { return true },
+		Approve:      func(Hello, net.Addr, string) bool { return true },
 		Target:       func() (Config, error) { return testTarget, nil },
 		NowMicros:    func() int64 { return 42 },
 		InputTCPPort: r.inLn.Addr().(*net.TCPAddr).Port,
@@ -191,6 +192,11 @@ func (r *rig) connect() *tab {
 		r.t.Fatal(err)
 	}
 	r.t.Cleanup(func() { in.Close() })
+	tok, _ := base64.StdEncoding.DecodeString(m["inputToken"].(string))
+	if len(tok) != InputTokenSize {
+		r.t.Fatalf("input token %v", m["inputToken"])
+	}
+	in.Write(tok)
 	tb.input = in
 	tb.sendLine(`{"type":"ready","configId":1,"lastStateSeq":0}`)
 	a := tb.expectType("active")
@@ -234,7 +240,7 @@ func TestProtoMismatch(t *testing.T) {
 }
 
 func TestNotApproved(t *testing.T) {
-	r := newRig(t, func(s *Server) { s.Approve = func(Hello, net.Addr) bool { return false } })
+	r := newRig(t, func(s *Server) { s.Approve = func(Hello, net.Addr, string) bool { return false } })
 	tb := r.dial(helloV2)
 	if m := tb.expectType("error"); m["code"] != "not_approved" {
 		t.Fatalf("%v", m)
@@ -400,7 +406,7 @@ func TestImplicitDownFiresWithoutInput(t *testing.T) {
 func TestReadInputStreamSkipsUnknownType(t *testing.T) {
 	var buf bytes.Buffer
 	touch := protov2.MarshalInputReset(5, 1)
-	touch[1] = 0x03 // reserved Touch type, disabled in stage 1
+	touch[1] = 0x20 // a type this build does not know
 	buf.Write(touch)
 	buf.Write(protov2.MarshalInputReset(5, 1))
 	var got []byte
@@ -425,13 +431,7 @@ func TestUDPTimePing(t *testing.T) {
 	clock := int64(1000)
 	var mu sync.Mutex
 	now := func() int64 { mu.Lock(); defer mu.Unlock(); clock += 5; return clock }
-	var delivered []byte
-	var dmu sync.Mutex
-	go ServeInputUDP(pc, func(m protov2.Message) {
-		dmu.Lock()
-		delivered = append(delivered, m.Header.MsgType)
-		dmu.Unlock()
-	}, func() uint32 { return 9 }, now)
+	go ServeInputUDP(pc, func() uint32 { return 9 }, now)
 
 	c, err := net.Dial("udp", pc.LocalAddr().String())
 	if err != nil {
@@ -453,21 +453,46 @@ func TestUDPTimePing(t *testing.T) {
 	if m.T1 != 222 || m.T2 <= 1000 || m.T3 <= m.T2 || m.Header.SessionID != 9 {
 		t.Fatalf("pong %+v", m)
 	}
-	// PenSamples over UDP are delivered.
-	s := protov2.PenSample{StrokeID: 1, SampleSeq: 1, ToolType: protov2.ToolPen}
-	ps, _ := protov2.MarshalPenSamples(9, 1, []protov2.PenSample{s})
-	c.Write(ps)
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		dmu.Lock()
-		got := append([]byte(nil), delivered...)
-		dmu.Unlock()
-		if reflect.DeepEqual(got, []byte{protov2.MsgPenSamples}) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("delivered %v", got)
-		}
-		time.Sleep(5 * time.Millisecond)
+}
+
+type touchRec struct {
+	recSink
+	touches []byte
+	resets  int
+}
+
+func (r *touchRec) Touch(t protov2.Touch) {
+	r.mu.Lock()
+	r.touches = append(r.touches, t.Action)
+	r.mu.Unlock()
+}
+func (r *touchRec) TouchReset() { r.mu.Lock(); r.resets++; r.mu.Unlock() }
+
+func TestEngineRoutesTouch(t *testing.T) {
+	sink := &touchRec{}
+	e := NewEngine(sink, nil)
+	go e.Run()
+	defer e.Close()
+	e.Start(9)
+	if _, err := e.Activate(context.Background(), 9, Config{ID: 1}, 0); err != nil {
+		t.Fatal(err)
+	}
+	msg := func(cfg uint16, a byte) protov2.Message {
+		return protov2.Message{Header: protov2.InputHeader{MsgType: protov2.MsgTouch, SessionID: 9, ConfigID: cfg},
+			Touch: protov2.Touch{Action: a}}
+	}
+	sink.mu.Lock()
+	sink.resets = 0 // Start released any earlier session's finger
+	sink.mu.Unlock()
+	e.Deliver(msg(1, protov2.TouchLeftDown))
+	e.Deliver(msg(2, protov2.TouchLeftDrag)) // stale config: dropped
+	e.Deliver(msg(2, protov2.TouchLeftUp))   // stale config: still releases
+	e.Deliver(protov2.Message{Header: protov2.InputHeader{MsgType: protov2.MsgTouch, SessionID: 8, ConfigID: 1},
+		Touch: protov2.Touch{Action: protov2.TouchLeftDown}}) // other session
+	e.call(func() {}) // wait until the engine handled them
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if !reflect.DeepEqual(sink.touches, []byte{protov2.TouchLeftDown}) || sink.resets != 1 {
+		t.Errorf("touches %v resets %d", sink.touches, sink.resets)
 	}
 }

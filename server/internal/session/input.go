@@ -5,6 +5,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"time"
 
 	"github.com/luke/android-mac/server/internal/protov2"
 )
@@ -12,9 +13,13 @@ import (
 // maxInputMessage is the largest length the 16-bit header field allows.
 const maxInputMessage = 0xFFFF
 
+// InputTokenSize is the length of the token that opens an input connection.
+const InputTokenSize = 16
+
 // ServeInputTCP accepts input connections (4.1) and delivers each framed
-// message. It returns when ln is closed.
-func ServeInputTCP(ln net.Listener, deliver func(protov2.Message)) error {
+// message. A connection must first send the session's input token, which
+// authorize checks; one that does not is closed. It returns when ln is closed.
+func ServeInputTCP(ln net.Listener, authorize func(token []byte) bool, deliver func(protov2.Message)) error {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -28,6 +33,13 @@ func ServeInputTCP(ln net.Listener, deliver func(protov2.Message)) error {
 		}
 		go func() {
 			defer c.Close()
+			tok := make([]byte, InputTokenSize)
+			c.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if _, err := io.ReadFull(c, tok); err != nil || !authorize(tok) {
+				log.Printf("input tcp %s: no valid session token, closed", c.RemoteAddr())
+				return
+			}
+			c.SetReadDeadline(time.Time{})
 			if err := ReadInputStream(c, deliver); err != nil {
 				log.Printf("input tcp %s: %v", c.RemoteAddr(), err)
 			}
@@ -66,10 +78,10 @@ func ReadInputStream(r io.Reader, deliver func(protov2.Message)) error {
 	}
 }
 
-// ServeInputUDP reads input datagrams (4.1, 5). TimePing for the current
-// session is answered with TimePong to the sender; other pings are
-// dropped. Every other valid message is delivered.
-func ServeInputUDP(pc net.PacketConn, deliver func(protov2.Message), sessionID func() uint32, nowMicros func() int64) error {
+// ServeInputUDP answers TimePing for the current session with TimePong to
+// the sender (5). Datagrams carry no session token, so no input is taken from
+// them: all input arrives on the authenticated TCP connection (4.1).
+func ServeInputUDP(pc net.PacketConn, sessionID func() uint32, nowMicros func() int64) error {
 	buf := make([]byte, 2048)
 	for {
 		n, addr, err := pc.ReadFrom(buf)
@@ -93,9 +105,5 @@ func ServeInputUDP(pc net.PacketConn, deliver func(protov2.Message), sessionID f
 			pc.WriteTo(pong, addr)
 			continue
 		}
-		if m.Header.MsgType == protov2.MsgTimePong {
-			continue
-		}
-		deliver(m)
 	}
 }

@@ -20,7 +20,7 @@ const (
 	maxMessageSize   = 0xFFFF
 )
 
-// Input message types (spec 4.2). 0x03 (Touch) is reserved in stage 1.
+// Input message types (spec 4.2). MsgTouch (0x03) is in touch.go.
 const (
 	MsgPenSamples byte = 0x01
 	MsgPenState   byte = 0x02
@@ -85,6 +85,7 @@ type Message struct {
 	T1       int64       // MsgTimePing, MsgTimePong
 	T2       int64       // MsgTimePong
 	T3       int64       // MsgTimePong
+	Touch    Touch       // MsgTouch
 }
 
 func putHeader(buf []byte, msgType byte, length int, sessionID uint32, configID uint16) {
@@ -256,6 +257,11 @@ func UnmarshalInput(buf []byte) (Message, error) {
 		if len(buf) != InputHeaderSize {
 			return m, ErrLength
 		}
+	case MsgTouch:
+		if len(buf) != TouchSize {
+			return m, ErrLength
+		}
+		m.Touch = getTouch(buf)
 	case MsgTimePing:
 		if len(buf) != TimePingSize {
 			return m, ErrLength

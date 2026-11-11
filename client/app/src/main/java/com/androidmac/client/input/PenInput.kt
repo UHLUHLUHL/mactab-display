@@ -27,6 +27,11 @@ class PenInput(
          * touch-down does not become out → in → down on the Mac; a real lift-off still leaves proximity.
          */
         const val EXIT_GRACE_MS = 60L
+        /**
+         * A hovering S Pen reports hover moves continuously. Proximity without any pen event for this long is
+         * stale (a lost hover exit, or injected taps that never hover) and no longer holds fingers off.
+         */
+        const val NEAR_STALE_US = 500_000L
     }
 
     var sessionId = 0L
@@ -34,6 +39,9 @@ class PenInput(
     var enabled = false
     var rect = Rect(0f, 0f, 1f, 1f)
     var contact = false; private set
+    /** The pen touches, or hovered recently, at [timeUs] (uptime): finger input yields to it. */
+    fun nearAt(timeUs: Long): Boolean = contact || (proximity && timeUs - lastEventUs < NEAR_STALE_US)
+    private var lastEventUs = 0L
     var lastStateSeq = 0L; private set
     private var strokeId = 0L
     private var sampleSeq = 0L
@@ -100,6 +108,7 @@ class PenInput(
     fun process(f: PenFrame) {
         if (!enabled || configId == 0) return
         val action = f.action
+        lastEventUs = f.current.timeUs
         fun sample(p: RawPoint, historical: Boolean): PenSample {
             val (nx, ny) = rect.normalize(p.x, p.y)
             sampleSeq = next(sampleSeq)

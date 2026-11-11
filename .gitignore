@@ -31,3 +31,6 @@ drawing/
 # OS
 .DS_Store
 Thumbs.db
+
+# Mac app bundle
+server/build/

@@ -1,0 +1,277 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/luke/android-mac/server/internal/extend"
+	"github.com/luke/android-mac/server/internal/macvideo"
+	"github.com/luke/android-mac/server/internal/menubar"
+	"github.com/luke/android-mac/server/internal/session"
+	"github.com/luke/android-mac/server/internal/settings"
+	"github.com/luke/android-mac/server/internal/tablet"
+)
+
+// inAppBundle reports whether the executable is MacTab.app/Contents/MacOS/….
+func inAppBundle() bool {
+	exe, err := os.Executable()
+	return err == nil && strings.Contains(exe, ".app/Contents/MacOS/")
+}
+
+const (
+	screenRecordingURL = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+	accessibilityURL   = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+)
+
+// app is the menu bar state. Settings apply from the next connection.
+type app struct {
+	dir  string
+	path string // settings.json
+	svc  *service
+
+	mu        sync.Mutex
+	set       settings.Settings
+	device    string // connected tablet, "" when idle
+	stream    string // current stream, extend mode
+	startErr  string
+	screenOK  bool
+	accessOK  bool
+	lastCheck time.Time
+}
+
+func runApp(dir string, displayID uint32) {
+	if logDir, err := os.UserHomeDir(); err == nil {
+		logDir = filepath.Join(logDir, "Library", "Logs", "MacTab")
+		if os.MkdirAll(logDir, 0o755) == nil {
+			if f, err := os.OpenFile(filepath.Join(logDir, "mactab.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+				log.SetOutput(io.MultiWriter(os.Stderr, f))
+			}
+		}
+	}
+	a := &app{dir: dir, path: filepath.Join(dir, "settings.json")}
+	a.set = settings.Load(a.path)
+	menubar.Run(a.action, func() {
+		a.checkPermissions(true)
+		svc, err := startService(serviceOptions{
+			dir: dir, displayID: displayID, gamma: a.set.PressureGamma,
+			open: a.open, approve: a.approve, onSession: a.session,
+		})
+		a.mu.Lock()
+		if err != nil {
+			a.startErr = err.Error()
+			log.Printf("app: %v", err)
+		}
+		a.svc = svc
+		a.mu.Unlock()
+		a.refresh()
+	})
+}
+
+// open serves each connection with the settings of that moment.
+func (a *app) open(h session.Hello, remote net.Addr) (session.Display, error) {
+	a.mu.Lock()
+	s := a.set
+	a.mu.Unlock()
+	if s.Mode == "tablet" {
+		return nil, session.ErrTabletMode
+	}
+	opt := extend.Options{FPS: s.FPS, Codec: s.Codec, Adapt: s.Adapt, PPI: 239, ShowCursor: s.ShowCursor,
+		OnStream: func(desc string) {
+			a.mu.Lock()
+			a.stream = desc
+			a.mu.Unlock()
+			a.refresh()
+		}}
+	if s.MaxWidth > 0 {
+		opt.MaxWidth, opt.MaxHeight = s.MaxWidth, 1<<16
+	}
+	return extend.Open(opt)(h, remote)
+}
+
+func (a *app) approve(h session.Hello, remote net.Addr, code string) bool {
+	host, _, _ := net.SplitHostPort(remote.String())
+	if code == "" {
+		return menubar.Approve("태블릿 연결 요청", fmt.Sprintf("%s (%s)에서 연결하려고 합니다.", h.Device, host), 60)
+	}
+	return menubar.Approve("태블릿 페어링 요청", fmt.Sprintf(
+		"%s (%s)\n\n코드: %s %s\n\n태블릿 화면에 같은 코드가 보이면 승인하세요. 한 번 페어링한 태블릿은 다음부터 묻지 않고 연결합니다.",
+		h.Device, host, code[:3], code[3:]), 60)
+}
+
+func (a *app) session(device string, started bool) {
+	a.mu.Lock()
+	if started {
+		a.device = device
+	} else {
+		a.device, a.stream = "", ""
+	}
+	a.mu.Unlock()
+	a.refresh()
+}
+
+// checkPermissions reads the two TCC grants; request asks for Screen
+// Recording (the system shows its own prompt once).
+func (a *app) checkPermissions(request bool) {
+	screen := macvideo.ScreenCaptureAllowed(request)
+	access := tablet.AccessibilityTrusted()
+	a.mu.Lock()
+	a.screenOK, a.accessOK, a.lastCheck = screen, access, time.Now()
+	a.mu.Unlock()
+}
+
+func (a *app) action(action, value string) {
+	a.mu.Lock()
+	s := a.set
+	switch action {
+	case "mode":
+		s.Mode = value
+	case "size":
+		s.MaxWidth, _ = strconv.Atoi(value)
+	case "fps":
+		s.FPS, _ = strconv.Atoi(value)
+	case "adapt":
+		s.Adapt = value
+	case "codec":
+		s.Codec = value
+	case "cursor":
+		s.ShowCursor = !s.ShowCursor
+	}
+	changed := s != a.set
+	if changed {
+		a.set = s.Valid()
+		if err := settings.Save(a.path, a.set); err != nil {
+			log.Printf("app: saving settings: %v", err)
+		}
+	}
+	svc := a.svc
+	a.mu.Unlock()
+
+	switch action {
+	case "disconnect":
+		if svc != nil {
+			svc.srv.Disconnect()
+		}
+	case "unpair":
+		if svc != nil {
+			svc.pairs.Remove(value)
+		}
+	case "unpairAll":
+		if svc != nil && menubar.Approve("모든 태블릿의 페어링을 해제할까요?", "다음 연결부터 태블릿과 Mac에 코드를 다시 확인해야 합니다.", 60) {
+			svc.pairs.Remove("")
+		}
+	case "open":
+		menubar.OpenURL(value)
+	case "recheck":
+		a.checkPermissions(false)
+	case "logs":
+		if home, err := os.UserHomeDir(); err == nil {
+			menubar.OpenURL("file://" + filepath.Join(home, "Library", "Logs", "MacTab"))
+		}
+	case "quit":
+		if svc != nil {
+			svc.stop()
+		}
+		os.Exit(0)
+	}
+	a.refresh()
+}
+
+func check(title, action, value string, on bool) menubar.Item {
+	return menubar.Item{Title: title, Action: action, Value: value, Checked: on}
+}
+
+// refresh rebuilds the menu from the current state.
+func (a *app) refresh() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s := a.set
+	var items []menubar.Item
+	add := func(it ...menubar.Item) { items = append(items, it...) }
+	sep := menubar.Item{Separator: true}
+
+	icon := menubar.IconIdle
+	switch {
+	case a.startErr != "":
+		add(menubar.Item{Title: "시작하지 못함: " + a.startErr, Disabled: true})
+		icon = menubar.IconAttention
+	case a.device != "":
+		line := "연결됨: " + a.device
+		if a.stream != "" {
+			line += " · " + a.stream
+		} else if s.Mode == "tablet" {
+			line += " · 펜 타블렛"
+		}
+		add(menubar.Item{Title: line, Disabled: true})
+		icon = menubar.IconConnected
+	default:
+		add(menubar.Item{Title: "대기 중 · 태블릿 앱에서 이 Mac을 고르세요", Disabled: true})
+	}
+	if !a.screenOK && s.Mode == "extend" {
+		add(menubar.Item{Title: "⚠︎ 화면 기록 권한 필요 · 설정 열기…", Action: "open", Value: screenRecordingURL})
+		icon = menubar.IconAttention
+	}
+	if !a.accessOK {
+		add(menubar.Item{Title: "⚠︎ 손쉬운 사용 권한 필요(펜·터치 입력) · 설정 열기…", Action: "open", Value: accessibilityURL})
+		icon = menubar.IconAttention
+	}
+	if !a.screenOK || !a.accessOK {
+		add(menubar.Item{Title: "권한 다시 확인", Action: "recheck"})
+	}
+	add(sep)
+
+	add(menubar.Item{Title: "모드", Sub: []menubar.Item{
+		check("확장 모니터", "mode", "extend", s.Mode == "extend"),
+		check("펜 타블렛(주 모니터에 그리기)", "mode", "tablet", s.Mode == "tablet"),
+	}})
+	sizes := []menubar.Item{check("태블릿 원본(최대)", "size", "0", s.MaxWidth == 0)}
+	for _, w := range []int{2560, 2220, 1920, 1600, 1480} {
+		sizes = append(sizes, check(fmt.Sprintf("최대 너비 %d", w), "size", strconv.Itoa(w), s.MaxWidth == w))
+	}
+	add(menubar.Item{Title: "전송 해상도", Sub: sizes})
+	add(menubar.Item{Title: "프레임률", Sub: []menubar.Item{
+		check("120fps", "fps", "120", s.FPS == 120),
+		check("60fps", "fps", "60", s.FPS == 60),
+	}})
+	add(menubar.Item{Title: "연결이 약할 때", Sub: []menubar.Item{
+		check("120fps 유지 · 해상도 낮춤", "adapt", "motion", s.Adapt == "motion"),
+		check("해상도 유지 · 60fps로 낮춤", "adapt", "clarity", s.Adapt == "clarity"),
+		check("조정하지 않음", "adapt", "off", s.Adapt == "off"),
+	}})
+	add(menubar.Item{Title: "코덱", Sub: []menubar.Item{
+		check("자동(HEVC 우선)", "codec", "auto", s.Codec == "auto"),
+		check("HEVC", "codec", "hevc", s.Codec == "hevc"),
+		check("H.264", "codec", "h264", s.Codec == "h264"),
+	}})
+	add(check("영상에 Mac 커서 표시", "cursor", "", s.ShowCursor))
+	add(menubar.Item{Title: "설정은 다음 연결부터 적용됩니다", Disabled: true})
+	add(sep)
+
+	var tabs []menubar.Item
+	if a.svc != nil {
+		for _, d := range a.svc.pairs.List() {
+			tabs = append(tabs, menubar.Item{Title: d.Name + " · 최근 " + d.LastSeen.Format("1/2 15:04"), Sub: []menubar.Item{
+				{Title: "페어링 해제", Action: "unpair", Value: d.Fingerprint},
+			}})
+		}
+	}
+	if len(tabs) == 0 {
+		tabs = append(tabs, menubar.Item{Title: "없음", Disabled: true})
+	} else {
+		tabs = append(tabs, sep, menubar.Item{Title: "모두 페어링 해제…", Action: "unpairAll"})
+	}
+	add(menubar.Item{Title: "페어링된 태블릿", Sub: tabs})
+	add(menubar.Item{Title: "연결 끊기", Action: "disconnect", Disabled: a.device == ""})
+	add(menubar.Item{Title: "로그 폴더 열기", Action: "logs"})
+	add(sep, menubar.Item{Title: "MacTab 종료", Action: "quit"})
+
+	menubar.SetMenu(items)
+	menubar.SetIcon(icon)
+}

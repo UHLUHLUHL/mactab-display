@@ -5,6 +5,7 @@ import (
 	"math"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/luke/android-mac/server/internal/protov2"
 )
@@ -90,7 +91,10 @@ func TestTilt(t *testing.T) {
 	}
 }
 
-type postRec struct{ got []string }
+type postRec struct {
+	got    []string
+	clicks []int
+}
 
 func (r *postRec) Proximity(enter bool, tool byte) {
 	r.got = append(r.got, fmt.Sprintf("prox:%v:%d", enter, tool))
@@ -99,6 +103,16 @@ func (r *postRec) Proximity(enter bool, tool byte) {
 func (r *postRec) Point(p Point) {
 	kind := [...]string{"hover", "down", "drag", "up"}[p.Kind]
 	r.got = append(r.got, fmt.Sprintf("%s:%.0f,%.0f:p%.2f:b%d:t%d", kind, p.X, p.Y, p.Pressure, p.Buttons, p.Tool))
+	r.clicks = append(r.clicks, p.Clicks)
+}
+
+func (r *postRec) Mouse(kind MouseKind, x, y float64, clicks int) {
+	name := [...]string{"move", "ldown", "ldrag", "lup", "rdown", "rup"}[kind]
+	r.got = append(r.got, fmt.Sprintf("%s:%.0f,%.0f:c%d", name, x, y, clicks))
+}
+
+func (r *postRec) Scroll(dx, dy float64, phase byte) {
+	r.got = append(r.got, fmt.Sprintf("scroll:%.0f,%.0f:ph%d", dx, dy, phase))
 }
 
 func ps(x, y, pressure float32, contact bool, tool, buttons byte) protov2.PenSample {
@@ -155,5 +169,74 @@ func TestSinkEraserAndButtons(t *testing.T) {
 	}
 	if !reflect.DeepEqual(r.got, want) {
 		t.Fatalf("got  %v\nwant %v", r.got, want)
+	}
+}
+
+func touchSink() (*Sink, *postRec, *time.Time) {
+	rec := &postRec{}
+	k := NewSink(rec, Mapper{Display: Rect{X: 100, Y: 0, Width: 1000, Height: 500}, Area: FullArea}, PressureCurve{Gamma: 1})
+	now := time.Unix(100, 0)
+	k.now = func() time.Time { return now }
+	return k, rec, &now
+}
+
+func TestFingerTapsCountClicks(t *testing.T) {
+	k, rec, now := touchSink()
+	tap := func(x float32) {
+		k.Touch(protov2.Touch{Action: protov2.TouchLeftDown, X: x, Y: 0.5})
+		k.Touch(protov2.Touch{Action: protov2.TouchLeftUp, X: x, Y: 0.5})
+	}
+	tap(0.5)
+	*now = now.Add(200 * time.Millisecond)
+	tap(0.502) // 2 pt away: same place
+	*now = now.Add(2 * time.Second)
+	tap(0.5)
+	want := []string{"move:600,250:c0", "ldown:600,250:c1", "lup:600,250:c1",
+		"move:602,250:c0", "ldown:602,250:c2", "lup:602,250:c2",
+		"move:600,250:c0", "ldown:600,250:c1", "lup:600,250:c1"}
+	if !reflect.DeepEqual(rec.got, want) {
+		t.Errorf("got %v\nwant %v", rec.got, want)
+	}
+}
+
+func TestFingerDragScrollAndReset(t *testing.T) {
+	k, rec, _ := touchSink()
+	k.Touch(protov2.Touch{Action: protov2.TouchLeftDown, X: 0.1, Y: 0.1, Clicks: 1})
+	k.Touch(protov2.Touch{Action: protov2.TouchLeftDrag, X: 0.2, Y: 0.1})
+	k.TouchReset() // connection lost mid-drag: the button must not stay down
+	k.Touch(protov2.Touch{Action: protov2.TouchScroll, Phase: protov2.ScrollBegan, X: 0.5, Y: 0.5, DX: 0, DY: 0.02})
+	k.Touch(protov2.Touch{Action: protov2.TouchScroll, Phase: protov2.ScrollChanged, X: 0.5, Y: 0.5, DX: 0.01, DY: 0})
+	k.Touch(protov2.Touch{Action: protov2.TouchScroll, Phase: protov2.ScrollEnded, X: 0.5, Y: 0.5})
+	k.Touch(protov2.Touch{Action: protov2.TouchRightClick, X: 0.5, Y: 0.5})
+	want := []string{"move:200,50:c0", "ldown:200,50:c1", "ldrag:300,50:c1", "lup:300,50:c1",
+		"move:600,250:c0", "scroll:0,10:ph1", "scroll:10,0:ph2", "scroll:0,0:ph3",
+		"move:600,250:c0", "rdown:600,250:c1", "rup:600,250:c1"}
+	if !reflect.DeepEqual(rec.got, want) {
+		t.Errorf("got %v\nwant %v", rec.got, want)
+	}
+}
+
+func TestPenDoubleTapCountsClicks(t *testing.T) {
+	k, rec, now := touchSink()
+	s := protov2.PenSample{X: 0.5, Y: 0.5, Pressure: 0.5, ToolType: protov2.ToolPen, Flags: protov2.SampleContact}
+	k.Down(s)
+	k.Up(s)
+	*now = now.Add(300 * time.Millisecond)
+	k.Down(s)
+	k.Up(s)
+	// prox, down, up, down, up: the second down and up carry click count 2.
+	if got := rec.clicks; !reflect.DeepEqual(got, []int{1, 1, 2, 2}) {
+		t.Errorf("clicks %v", got)
+	}
+}
+
+func TestFingerYieldsToPen(t *testing.T) {
+	k, rec, _ := touchSink()
+	k.Down(protov2.PenSample{X: 0.5, Y: 0.5, ToolType: protov2.ToolPen, Flags: protov2.SampleContact})
+	n := len(rec.got)
+	k.Touch(protov2.Touch{Action: protov2.TouchLeftDown, X: 0.1, Y: 0.1})
+	k.Touch(protov2.Touch{Action: protov2.TouchScroll, Phase: protov2.ScrollBegan, X: 0.1, Y: 0.1, DY: 0.1})
+	if len(rec.got) != n {
+		t.Errorf("finger posted while pen down: %v", rec.got[n:])
 	}
 }

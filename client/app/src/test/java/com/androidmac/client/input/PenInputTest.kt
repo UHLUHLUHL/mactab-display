@@ -82,4 +82,13 @@ class PenInputTest {
         pen.pause()
         assertEquals(emptyList<String>(), kinds())
     }
+
+    @Test fun proximityWithoutExitGoesStale() {
+        // An injected (or exit-less) tap: down and up at t=1 ms, no hover exit afterwards.
+        pen.process(frame(MotionEvent.ACTION_DOWN))
+        assertEquals(true, pen.nearAt(1_000))
+        pen.process(frame(MotionEvent.ACTION_UP))
+        assertEquals(true, pen.nearAt(1_000 + PenInput.NEAR_STALE_US - 1))
+        assertEquals(false, pen.nearAt(1_000 + PenInput.NEAR_STALE_US))
+    }
 }
