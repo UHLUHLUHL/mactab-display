@@ -34,5 +34,16 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-codesign --force --sign - "$OUT"
+# Ad-hoc signatures pin the macOS privacy grants (Screen Recording,
+# Accessibility) to this exact build, so every rebuild needs them again and the
+# old list entry silently stops applying. A fixed local identity keeps them:
+# create a self-signed code-signing certificate named "MacTab Local" in the
+# login keychain once (docs/mactab/design.md). Without it, sign ad hoc.
+IDENTITY=${MACTAB_SIGN:-MacTab Local}
+if security find-certificate -c "$IDENTITY" >/dev/null 2>&1; then
+  codesign --force --sign "$IDENTITY" "$OUT"
+else
+  echo "note: no \"$IDENTITY\" certificate, signing ad hoc (privacy grants reset on each rebuild)"
+  codesign --force --sign - "$OUT"
+fi
 echo "built $OUT"
