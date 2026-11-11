@@ -381,7 +381,7 @@ TCP 9000, UTF-8 JSON 한 줄(`\n`으로 끝남)이 메시지 하나다. 모든 �
 | `stats` | 탭 → 맥 | 1초마다. 수신·디코딩·표시 fps, 손실 패킷 수(`packetSeq` 기준), 마감 초과 프레임 수, 디코더 대기열, 실제 패널 주사율, 열 상태, Wi-Fi 저지연 잠금 적용 여부. 직전 1초에 조립된 프레임의 `arrivalP50Us`·`arrivalP95Us`·`arrivalMaxUs`(맥 캡처→탭 조립 완료, 시계 오프셋 적용, 오프셋이 없으면 생략)와 `decodeP50Us`·`decodeP95Us`(디코더 입력→출력). 맥의 적응 제어가 이 값을 쓴다 |
 | `orientation` | 탭 → 맥 | `{"type":"orientation","portrait":bool}`. 탭 화면 방향이 바뀌면 보낸다. 맥은 가상 모니터의 가로·세로를 바꾸고 새 `configure`(가로·세로가 바뀐 전송 크기)로 이어 간다. 펜 획 중에는 획이 끝난 뒤 적용된다 |
 | `heartbeat` | 양방향 | 1초마다 `{"type":"heartbeat","t":<보낸 쪽 단조 µs>}`. 3초 동안 받지 못하면 상대가 끊긴 것으로 본다 |
-| `bye` | 양방향 | `reason`. 명시적 종료. 맥은 가상 모니터를 제거 |
+| `bye` | 양방향 | `reason`. 명시적 종료. 맥은 가상 모니터를 제거. 맥이 보낸 `reason: "reconnect"`는 설정(모드) 변경 때문의 종료로, 탭은 오류로 표시하지 않고 즉시 다시 연결 |
 | `error` | 양방향 | `code`, `message`. `proto_mismatch`, `unsupported_config`, `unknown_type` 등 |
 
 ### 6.5 페어링과 TLS

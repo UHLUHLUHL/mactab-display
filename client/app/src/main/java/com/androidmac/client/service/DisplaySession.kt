@@ -35,6 +35,8 @@ class DisplaySession(private val context: Context, private val listener: Listene
         suspend fun confirmPairing(code: String): Boolean
         /** Once a second while video runs. */
         fun info(info: com.androidmac.client.ui.LinkInfo)
+        /** The Mac ended the session to start a new one (its mode changed). */
+        fun reconnect()
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val control = ControlClient()
@@ -163,7 +165,7 @@ class DisplaySession(private val context: Context, private val listener: Listene
                     try { video!!.receive(address, { packet, now ->
                         val a = assembler
                         if (packet.sessionId == s.id) { countPacket(packet.packetSeq); a?.accept(packet, now) }
-                    }, { now -> assembler?.poll(now) }) } catch (e: Exception) { fail(e) }
+                    }, { now -> assembler?.let { it.poll(now); it.assembling() } ?: false }) } catch (e: Exception) { fail(e) }
                 }
                 startClock(address, s)
                 lastHeartbeatUs = UptimeClock.nowUs()
@@ -183,7 +185,8 @@ class DisplaySession(private val context: Context, private val listener: Listene
                 if (c.hasVideo) requestKeyframe("initial_idr")
             }
             "heartbeat" -> lastHeartbeatUs = UptimeClock.nowUs()
-            "bye" -> fail(IllegalStateException("맥에서 연결을 종료했습니다"))
+            "bye" -> if (m.optString("reason") == "reconnect") { close(); listener.reconnect() }
+                else fail(IllegalStateException("맥에서 연결을 종료했습니다"))
             "error" -> fail(IllegalStateException("${m.optString("code")}: ${m.optString("message")}"))
             else -> sendControl(JSONObject().put("type", "error").put("code", "unknown_type").put("message", m.optString("type")))
         }
@@ -287,13 +290,15 @@ class DisplaySession(private val context: Context, private val listener: Listene
             decode?.let { stats.put("decodeP50Us", it.p50).put("decodeP95Us", it.p95) }
             sendControl(stats)
             val c = config
+            val currentMa = batteryCurrentMa()
+            if (debuggable) Log.i("MacTab", "power: battery ${currentMa ?: "?"} mA, display ${stats.getDouble("displayFps")} fps")
             if (gate.enabled && c?.hasVideo == true) listener.info(com.androidmac.client.ui.LinkInfo(
                 stream = "${c.codec.uppercase()} ${c.width}×${c.height} · ${c.fps}fps 요청",
                 receiveFps = stats.getDouble("receiveFps"), displayFps = stats.getDouble("displayFps"), panelHz = listener.panelRate(),
                 rttMs = lastRttUs?.let { it / 1000.0 }, arrivalP50Ms = arrival?.let { it.p50 / 1000.0 },
                 arrivalP95Ms = arrival?.let { it.p95 / 1000.0 }, decodeP50Ms = decode?.let { it.p50 / 1000.0 },
                 lostPackets = lostPackets, lateFrames = assembler?.lostFrames ?: 0L,
-                thermal = stats.getInt("thermalStatus")))
+                thermal = stats.getInt("thermalStatus"), batteryMa = currentMa))
             prevRx = receivedFrames; prevDecoded = decoded; prevRendered = rendered; previousUs = now
             if (active && assembler?.waitingForIdr == true) requestKeyframe("waiting_idr")
         }
@@ -341,6 +346,14 @@ class DisplaySession(private val context: Context, private val listener: Listene
             wifiLock = context.applicationContext.getSystemService(WifiManager::class.java)
                 .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "MacTab-session").apply { setReferenceCounted(false); acquire() }
         }
+    }
+    private val battery = context.getSystemService(android.os.BatteryManager::class.java)
+    private val debuggable = context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+    /** Battery current, negative while discharging. Some devices report mA instead of the documented µA. */
+    private fun batteryCurrentMa(): Int? {
+        val v = battery?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: return null
+        if (v == Int.MIN_VALUE || v == 0) return null
+        return if (kotlin.math.abs(v) > 20_000) v / 1000 else v
     }
     private fun fail(t: Throwable) {
         if (t is CancellationException || closed) return

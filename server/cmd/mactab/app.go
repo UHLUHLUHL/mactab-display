@@ -31,7 +31,8 @@ const (
 	accessibilityURL   = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
 )
 
-// app is the menu bar state. Settings apply from the next connection.
+// app is the menu bar state. Settings apply at once: stream settings to the
+// running display, a mode change by reconnecting the tablet.
 type app struct {
 	dir  string
 	path string // settings.json
@@ -41,6 +42,7 @@ type app struct {
 	set       settings.Settings
 	device    string // connected tablet, "" when idle
 	stream    string // current stream, extend mode
+	disp      *extend.Display // the running extend display, nil otherwise
 	startErr  string
 	screenOK  bool
 	accessOK  bool
@@ -83,17 +85,47 @@ func (a *app) open(h session.Hello, remote net.Addr) (session.Display, error) {
 	if s.Mode == "tablet" {
 		return nil, session.ErrTabletMode
 	}
-	opt := extend.Options{FPS: s.FPS, Codec: s.Codec, Adapt: s.Adapt, PPI: 239, ShowCursor: s.ShowCursor,
-		OnStream: func(desc string) {
-			a.mu.Lock()
-			a.stream = desc
-			a.mu.Unlock()
-			a.refresh()
-		}}
-	if s.MaxWidth > 0 {
-		opt.MaxWidth, opt.MaxHeight = s.MaxWidth, 1<<16
+	opt := streamOptions(s)
+	opt.PPI = 239
+	opt.OnStream = func(desc string) {
+		a.mu.Lock()
+		a.stream = desc
+		a.mu.Unlock()
+		a.refresh()
 	}
-	return extend.Open(opt)(h, remote)
+	d, err := extend.Open(opt)(h, remote)
+	if err != nil {
+		return nil, err
+	}
+	ed := d.(*extend.Display)
+	a.mu.Lock()
+	a.disp = ed
+	a.mu.Unlock()
+	return appDisplay{ed, a}, nil
+}
+
+// streamOptions are the menu's stream settings.
+func streamOptions(s settings.Settings) extend.Options {
+	o := extend.Options{FPS: s.FPS, Codec: s.Codec, Adapt: s.Adapt, ShowCursor: s.ShowCursor}
+	if s.MaxWidth > 0 {
+		o.MaxWidth, o.MaxHeight = s.MaxWidth, 1<<16
+	}
+	return o
+}
+
+// appDisplay forgets the display when the session closes it.
+type appDisplay struct {
+	*extend.Display
+	a *app
+}
+
+func (d appDisplay) Close() {
+	d.a.mu.Lock()
+	if d.a.disp == d.Display {
+		d.a.disp = nil
+	}
+	d.a.mu.Unlock()
+	d.Display.Close()
 }
 
 func (a *app) approve(h session.Hello, remote net.Addr, code string) bool {
@@ -144,15 +176,29 @@ func (a *app) action(action, value string) {
 	case "cursor":
 		s.ShowCursor = !s.ShowCursor
 	}
-	changed := s != a.set
+	old := a.set
+	changed := s != old
 	if changed {
 		a.set = s.Valid()
 		if err := settings.Save(a.path, a.set); err != nil {
 			log.Printf("app: saving settings: %v", err)
 		}
 	}
-	svc := a.svc
+	svc, disp, connected, now := a.svc, a.disp, a.device != "", a.set
 	a.mu.Unlock()
+
+	switch {
+	case !changed || svc == nil || !connected:
+	case now.Mode != old.Mode:
+		log.Printf("app: mode %s → %s, reconnecting the tablet", old.Mode, now.Mode)
+		svc.srv.Reconnect()
+	case disp != nil: // the rest of the menu is stream settings
+		go func() {
+			if err := disp.Apply(streamOptions(now)); err != nil {
+				log.Printf("app: applying settings: %v", err)
+			}
+		}()
+	}
 
 	switch action {
 	case "disconnect":
@@ -251,7 +297,6 @@ func (a *app) refresh() {
 		check("H.264", "codec", "h264", s.Codec == "h264"),
 	}})
 	add(check("영상에 Mac 커서 표시", "cursor", "", s.ShowCursor))
-	add(menubar.Item{Title: "설정은 다음 연결부터 적용됩니다", Disabled: true})
 	add(sep)
 
 	var tabs []menubar.Item

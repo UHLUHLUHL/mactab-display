@@ -24,19 +24,19 @@ import kotlin.math.roundToInt
 data class LinkInfo(
     val stream: String, val receiveFps: Double, val displayFps: Double, val panelHz: Float,
     val rttMs: Double?, val arrivalP50Ms: Double?, val arrivalP95Ms: Double?, val decodeP50Ms: Double?,
-    val lostPackets: Long, val lateFrames: Long, val thermal: Int,
+    val lostPackets: Long, val lateFrames: Long, val thermal: Int, val batteryMa: Int? = null,
 )
 
 /**
- * Floating control in place of the fixed top overlay, which covered the Mac's menu bar: a small bubble
- * that shows the displayed fps and, by its ring colour, the delay; drag to move (it snaps to the nearer
+ * Floating control in place of the fixed top overlay, which covered the Mac's menu bar: a small, quiet
+ * bubble (it does not change with the link; the numbers are in the panel); drag to move (it snaps to the nearer
  * side edge and remembers where), tap to open a panel with link details, opacity and disconnect.
  */
 @SuppressLint("ViewConstructor")
 class FloatingPanel(context: Context, private val settings: ClientSettings, private val onDisconnect: () -> Unit) :
     FrameLayout(context) {
     private val dp = resources.displayMetrics.density
-    private val bubbleSize = (56 * dp).roundToInt()
+    private val bubbleSize = (40 * dp).roundToInt()
     private val margin = (12 * dp).roundToInt()
     private val bubble = Bubble()
     private val panel = LinearLayout(context)
@@ -89,7 +89,7 @@ class FloatingPanel(context: Context, private val settings: ClientSettings, priv
     fun setTitle(text: String) { title.text = text }
 
     /** Before the stream runs: connection steps or the failure. */
-    fun setMessage(text: String) { details.text = text; bubble.label = "…"; bubble.ring = Color.GRAY; bubble.invalidate() }
+    fun setMessage(text: String) { details.text = text }
 
     fun update(i: LinkInfo) {
         fun ms(v: Double?) = v?.let { "%.1f ms".format(it) } ?: "측정 중"
@@ -100,17 +100,9 @@ class FloatingPanel(context: Context, private val settings: ClientSettings, priv
             appendLine("맥 캡처 → 수신 p50 ${ms(i.arrivalP50Ms)} · p95 ${ms(i.arrivalP95Ms)}")
             appendLine("디코드 p50 ${ms(i.decodeP50Ms)}")
             append("손실 패킷 ${i.lostPackets} · 늦은 프레임 ${i.lateFrames}")
+            i.batteryMa?.let { append("\n배터리 전류 ${if (it < 0) "${-it} mA 사용" else "$it mA 충전"}") }
             if (i.thermal >= 3) append("\n태블릿 발열 단계 ${i.thermal}: 성능이 제한될 수 있습니다")
         }
-        bubble.label = i.displayFps.roundToInt().toString()
-        val p95 = i.arrivalP95Ms
-        bubble.ring = when {
-            p95 == null -> Color.GRAY
-            p95 < 40 -> Color.rgb(80, 200, 120)
-            p95 < 100 -> Color.rgb(240, 190, 60)
-            else -> Color.rgb(235, 80, 80)
-        }
-        bubble.invalidate()
     }
 
     private fun applyAlpha() { bubble.alpha = settings.overlayAlpha; panel.alpha = maxOf(settings.overlayAlpha, 0.6f) }
@@ -132,14 +124,13 @@ class FloatingPanel(context: Context, private val settings: ClientSettings, priv
         }
     }
 
+    /** A quiet handle: grey disc, thin edge and three dots. It never changes with the link; numbers are in the panel. */
     private inner class Bubble : View(context) {
-        var label = "…"
-        var ring = Color.GRAY
-        private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(220, 22, 26, 34) }
-        private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 3 * dp }
-        private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE; textAlign = Paint.Align.CENTER; textSize = 17 * dp; typeface = Typeface.DEFAULT_BOLD
+        private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(150, 40, 42, 46) }
+        private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeWidth = 1 * dp; color = Color.argb(70, 255, 255, 255)
         }
+        private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 230, 232, 236) }
         private val slop = ViewConfiguration.get(context).scaledTouchSlop
         private var downX = 0f; private var downY = 0f; private var startX = 0f; private var startY = 0f
         private var dragging = false
@@ -147,8 +138,9 @@ class FloatingPanel(context: Context, private val settings: ClientSettings, priv
         override fun onDraw(c: Canvas) {
             val r = width / 2f
             c.drawCircle(r, r, r - stroke.strokeWidth, fill)
-            stroke.color = ring; c.drawCircle(r, r, r - stroke.strokeWidth, stroke)
-            c.drawText(label, r, r - (text.ascent() + text.descent()) / 2, text)
+            c.drawCircle(r, r, r - stroke.strokeWidth, stroke)
+            val gap = 7 * dp
+            for (k in -1..1) c.drawCircle(r + k * gap, r, 2 * dp, dot)
         }
 
         @SuppressLint("ClickableViewAccessibility")

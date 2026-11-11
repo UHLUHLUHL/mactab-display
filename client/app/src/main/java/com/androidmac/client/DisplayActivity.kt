@@ -145,6 +145,12 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
         floating.setMessage(text)
         if (text == "화면 연결됨") statusText.visibility = View.GONE
     }
+    override fun reconnect() {
+        if (isFinishing) return
+        statusText.text = "맥 설정이 바뀌어 다시 연결하는 중…"; statusText.visibility = View.VISIBLE
+        // The old session's sockets close first; the Mac waits for it before serving the new one.
+        root.postDelayed({ if (!isFinishing && !failure) { session = null; started = false; startSession() } }, 300)
+    }
     override fun failed(message: String) {
         failure = true; statusText.text = "연결 종료 · $message"; statusText.visibility = View.VISIBLE
         floating.setMessage("연결 종료 · $message")

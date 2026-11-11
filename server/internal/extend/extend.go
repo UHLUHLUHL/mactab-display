@@ -82,16 +82,9 @@ func open(opt Options, prof *profiles, h session.Hello, remote net.Addr) (*Displ
 		pw, ph = ph, pw
 	}
 	log.Printf("extend: tablet panel %dx%d, rates %v, decoders %+v", h.Panel.Width, h.Panel.Height, h.Panel.RefreshRates, h.Decoders)
-	priority := opt.Adapt
-	if priority == AdaptOff {
-		priority = AdaptMotion
-	}
-	ladder, err := video.Ladder(pw, ph, h.Panel.RefreshRates, h.Decoders, opt.MaxWidth, opt.MaxHeight, opt.FPS, opt.Codec, priority)
+	ladder, err := buildLadder(opt, h, pw, ph)
 	if err != nil {
 		return nil, err
-	}
-	if opt.Adapt == AdaptOff {
-		ladder = ladder[:1]
 	}
 	tcp, ok := remote.(*net.TCPAddr)
 	if !ok {
@@ -138,15 +131,32 @@ func open(opt Options, prof *profiles, h session.Hello, remote net.Addr) (*Displ
 		conn.Close()
 		return nil, fmt.Errorf("virtual display %d did not come online", info.ID)
 	}
-	d := &Display{opt: opt, prof: prof, netKey: netKey, ctrl: ctrl, target: ladder[ctrl.rung], bitrate: ctrl.bitrate,
+	d := &Display{opt: opt, hello: h, prof: prof, netKey: netKey, ctrl: ctrl, target: ladder[ctrl.rung], bitrate: ctrl.bitrate,
 		disp: disp, conn: conn, done: make(chan struct{}), landscape: ladder, panelW: pw, panelH: ph}
 	log.Printf("extend: pacing %d bps", opt.PacingBps)
 	return d, nil
 }
 
+// buildLadder lists the rungs for the landscape panel pw×ph under opt.
+func buildLadder(opt Options, h session.Hello, pw, ph int) ([]video.Choice, error) {
+	priority := opt.Adapt
+	if priority == AdaptOff {
+		priority = AdaptMotion
+	}
+	ladder, err := video.Ladder(pw, ph, h.Panel.RefreshRates, h.Decoders, opt.MaxWidth, opt.MaxHeight, opt.FPS, opt.Codec, priority)
+	if err != nil {
+		return nil, err
+	}
+	if opt.Adapt == AdaptOff {
+		ladder = ladder[:1]
+	}
+	return ladder, nil
+}
+
 // Display implements session.Display.
 type Display struct {
 	opt    Options
+	hello  session.Hello
 	prof   *profiles
 	netKey string
 	disp   *macvideo.Display
@@ -215,7 +225,7 @@ func pipelineConfig(cfg session.Config, bitrate int, cursor bool) macvideo.Pipel
 }
 
 func sameStream(a, b macvideo.PipelineConfig) bool {
-	return a.Width == b.Width && a.Height == b.Height && a.FPS == b.FPS && a.HEVC == b.HEVC
+	return a.Width == b.Width && a.Height == b.Height && a.FPS == b.FPS && a.HEVC == b.HEVC && a.ShowCursor == b.ShowCursor
 }
 
 // Activated starts the pipeline on first activation. A later config with the same
@@ -234,6 +244,7 @@ func (d *Display) Activated(sid uint32, cfg session.Config) {
 	pc := pipelineConfig(cfg, d.bitrate, d.opt.ShowCursor)
 	if d.pipe != nil && sameStream(pc, d.running) {
 		d.configID.Store(uint32(cfg.ID))
+		d.pipe.SetBitrate(d.bitrate)
 		d.pipe.RequestKeyframe()
 		return
 	}
@@ -328,6 +339,57 @@ func (d *Display) SetPortrait(portrait bool) {
 	if reconf != nil {
 		go reconf(cfg)
 	}
+}
+
+// Apply takes new limits during the session (the menu bar settings): the ladder is
+// rebuilt from the tablet's hello and the stream restarts at its top rung, at the
+// rung's nominal rate, from where the controller backs off as on a new network. The
+// monitor's refresh follows the new top rate. Pacing and the network memory stay.
+func (d *Display) Apply(o Options) error {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil
+	}
+	opt := d.opt
+	opt.MaxWidth, opt.MaxHeight, opt.FPS, opt.Codec, opt.Adapt, opt.ShowCursor, opt.Bitrate =
+		o.MaxWidth, o.MaxHeight, o.FPS, o.Codec, o.Adapt, o.ShowCursor, o.Bitrate
+	opt.ProfilePath = "-" // withDefaults must not replace the kept value below
+	opt = opt.withDefaults()
+	opt.ProfilePath = d.opt.ProfilePath
+	landscape, err := buildLadder(opt, d.hello, d.panelW, d.panelH)
+	if err != nil {
+		d.mu.Unlock()
+		return err
+	}
+	ladder := make([]video.Choice, len(landscape))
+	for i, c := range landscape {
+		if d.portrait {
+			c.Width, c.Height = c.Height, c.Width
+		}
+		ladder[i] = c
+	}
+	if landscape[0].FPS != d.landscape[0].FPS {
+		w, h := d.panelW/2, d.panelH/2
+		if d.portrait {
+			w, h = h, w
+		}
+		if err := d.disp.SetMode(w, h, float64(landscape[0].FPS)); err != nil {
+			log.Printf("extend: monitor stays at %d Hz: %v", d.landscape[0].FPS, err)
+		}
+	}
+	d.opt, d.landscape = opt, landscape
+	d.ctrl = newController(ladder, opt.Bitrate, 0, 0)
+	d.ctrl.bitrate = d.ctrl.nominal(0)
+	d.target, d.bitrate = ladder[0], d.ctrl.bitrate
+	reconf, cfg := d.reconf, d.configLocked()
+	d.mu.Unlock()
+	log.Printf("extend: settings applied: adapt %s, cursor %v, stream %s at %.1f Mbps", opt.Adapt, opt.ShowCursor,
+		rungName(cfg2choice(cfg)), mbps(cfg.Video.Bitrate))
+	if reconf != nil {
+		reconf(cfg)
+	}
+	return nil
 }
 
 func cfg2choice(c session.Config) video.Choice {

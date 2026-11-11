@@ -74,6 +74,9 @@ class FrameAssembler(
         poll(nowUs)
     }
 
+    /** Whether packets of an unfinished frame are held (their loss deadlines need [poll]). */
+    @Synchronized fun assembling() = frames.isNotEmpty()
+
     @Synchronized fun poll(nowUs: Long) {
         if (waitingForIdr) {
             val idr = frames.values.firstOrNull { it.complete() && it.header.frameType == 1 }

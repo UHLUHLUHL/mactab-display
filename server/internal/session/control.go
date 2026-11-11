@@ -208,6 +208,17 @@ func (s *Server) Disconnect() {
 	}
 }
 
+// Reconnect ends the current session with bye reason "reconnect"; the tablet
+// connects again at once (a mode change on the Mac needs a new session).
+func (s *Server) Reconnect() {
+	s.mu.Lock()
+	c := s.cur
+	s.mu.Unlock()
+	if c != nil {
+		c.closeWith("reconnect")
+	}
+}
+
 // ErrNoConnection is returned by Reconfigure when no tablet is connected.
 var ErrNoConnection = errors.New("session: no tablet connected")
 
