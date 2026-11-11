@@ -1,0 +1,315 @@
+{
+  "spec": "docs/mactab/protocol-v2.md",
+  "notes": [
+    "All integers and float32 values are big-endian.",
+    "Float fields use exactly representable float32 values; \"NaN\" means bits 0x7FC00000.",
+    "video_header vectors contain only the 36-byte header (no payload).",
+    "Decoders must reject every entry in 'invalid'."
+  ],
+  "valid": [
+    {
+      "name": "video_idr_first_packet",
+      "kind": "video_header",
+      "fields": {
+        "flags": 3,
+        "frameType": 1,
+        "sessionId": 17,
+        "frameId": 1,
+        "packetSeq": 1,
+        "sendOffsetUs": 0,
+        "lastSendOffsetUs": 1500,
+        "configId": 1,
+        "packetIndex": 0,
+        "packetCount": 12,
+        "captureTimeUs": 20015998343868
+      },
+      "size": 36,
+      "hex": "0203010000000011000000010000000100000000000005dc00010000000c123456789abc"
+    },
+    {
+      "name": "video_p_ref_middle_packet",
+      "kind": "video_header",
+      "fields": {
+        "flags": 0,
+        "frameType": 2,
+        "sessionId": 17,
+        "frameId": 2,
+        "packetSeq": 14,
+        "sendOffsetUs": 400,
+        "lastSendOffsetUs": 800,
+        "configId": 1,
+        "packetIndex": 1,
+        "packetCount": 3,
+        "captureTimeUs": 20015998377532
+      },
+      "size": 36,
+      "hex": "0200020000000011000000020000000e0000019000000320000100010003123456791e3c"
+    },
+    {
+      "name": "video_p_nonref_single_packet",
+      "kind": "video_header",
+      "fields": {
+        "flags": 0,
+        "frameType": 4,
+        "sessionId": 17,
+        "frameId": 3,
+        "packetSeq": 16,
+        "sendOffsetUs": 0,
+        "lastSendOffsetUs": 0,
+        "configId": 2,
+        "packetIndex": 0,
+        "packetCount": 1,
+        "captureTimeUs": 20015998386556
+      },
+      "size": 36,
+      "hex": "02000400000000110000000300000010000000000000000000020000000112345679417c"
+    },
+    {
+      "name": "video_max_values",
+      "kind": "video_header",
+      "fields": {
+        "flags": 3,
+        "frameType": 1,
+        "sessionId": 4294967295,
+        "frameId": 4294967295,
+        "packetSeq": 4294967295,
+        "sendOffsetUs": 4294967295,
+        "lastSendOffsetUs": 4294967295,
+        "configId": 65535,
+        "packetIndex": 65534,
+        "packetCount": 65535,
+        "captureTimeUs": 281474976710655
+      },
+      "size": 36,
+      "hex": "02030100fffffffffffffffffffffffffffffffffffffffffffffffeffffffffffffffff"
+    },
+    {
+      "name": "pen_state_down",
+      "kind": "pen_state",
+      "fields": {
+        "sessionId": 17,
+        "configId": 1,
+        "event": 2,
+        "stateSeq": 5,
+        "sample": {
+          "strokeId": 3,
+          "sampleSeq": 100,
+          "eventTimeUs": 123456789012,
+          "x": 0.25,
+          "y": 0.75,
+          "pressure": 0.5,
+          "tilt": 0.5,
+          "orientation": -1.5,
+          "toolType": 1,
+          "buttons": 0,
+          "flags": 1
+        }
+      },
+      "size": 60,
+      "hex": "0202003c0000001100010000020000000000000500000003000000640000001cbe991a143e8000003f4000003f0000003f000000bfc0000001000100"
+    },
+    {
+      "name": "pen_state_up_no_tilt",
+      "kind": "pen_state",
+      "fields": {
+        "sessionId": 17,
+        "configId": 1,
+        "event": 3,
+        "stateSeq": 6,
+        "sample": {
+          "strokeId": 3,
+          "sampleSeq": 103,
+          "eventTimeUs": 123456812345,
+          "x": 0.5,
+          "y": 0.5,
+          "pressure": 0.0,
+          "tilt": "NaN",
+          "orientation": "NaN",
+          "toolType": 1,
+          "buttons": 0,
+          "flags": 0
+        }
+      },
+      "size": 60,
+      "hex": "0202003c0000001100010000030000000000000600000003000000670000001cbe9975393f0000003f000000000000007fc000007fc0000001000000"
+    },
+    {
+      "name": "pen_state_proximity_in_eraser_button",
+      "kind": "pen_state",
+      "fields": {
+        "sessionId": 17,
+        "configId": 1,
+        "event": 1,
+        "stateSeq": 1,
+        "sample": {
+          "strokeId": 0,
+          "sampleSeq": 1,
+          "eventTimeUs": 1000,
+          "x": 0.0,
+          "y": 1.0,
+          "pressure": 0.0,
+          "tilt": 0.0,
+          "orientation": 0.0,
+          "toolType": 2,
+          "buttons": 1,
+          "flags": 0
+        }
+      },
+      "size": 60,
+      "hex": "0202003c00000011000100000100000000000001000000000000000100000000000003e8000000003f80000000000000000000000000000002010000"
+    },
+    {
+      "name": "pen_samples_two_contact_one_historical",
+      "kind": "pen_samples",
+      "fields": {
+        "sessionId": 17,
+        "configId": 1,
+        "samples": [
+          {
+            "strokeId": 3,
+            "sampleSeq": 101,
+            "eventTimeUs": 123456793178,
+            "x": 0.3125,
+            "y": 0.6875,
+            "pressure": 0.625,
+            "tilt": 0.5,
+            "orientation": -1.5,
+            "toolType": 1,
+            "buttons": 0,
+            "flags": 3
+          },
+          {
+            "strokeId": 3,
+            "sampleSeq": 102,
+            "eventTimeUs": 123456797345,
+            "x": 0.375,
+            "y": 0.625,
+            "pressure": 0.75,
+            "tilt": 0.5,
+            "orientation": -1.5,
+            "toolType": 1,
+            "buttons": 0,
+            "flags": 1
+          }
+        ]
+      },
+      "size": 96,
+      "hex": "0201006000000011000100000200000000000003000000650000001cbe992a5a3ea000003f3000003f2000003f000000bfc000000100030000000003000000660000001cbe993aa13ec000003f2000003f4000003f000000bfc0000001000100"
+    },
+    {
+      "name": "pen_samples_hover",
+      "kind": "pen_samples",
+      "fields": {
+        "sessionId": 17,
+        "configId": 1,
+        "samples": [
+          {
+            "strokeId": 3,
+            "sampleSeq": 104,
+            "eventTimeUs": 123456820000,
+            "x": 0.5,
+            "y": 0.5,
+            "pressure": 0.0,
+            "tilt": 0.25,
+            "orientation": 1.0,
+            "toolType": 1,
+            "buttons": 0,
+            "flags": 0
+          }
+        ]
+      },
+      "size": 56,
+      "hex": "0201003800000011000100000100000000000003000000680000001cbe9993203f0000003f000000000000003e8000003f80000001000000"
+    },
+    {
+      "name": "input_reset",
+      "kind": "input_reset",
+      "fields": {
+        "sessionId": 17,
+        "configId": 1
+      },
+      "size": 12,
+      "hex": "0204000c0000001100010000"
+    },
+    {
+      "name": "time_ping",
+      "kind": "time_ping",
+      "fields": {
+        "sessionId": 17,
+        "configId": 0,
+        "t1": 5000000
+      },
+      "size": 20,
+      "hex": "02100014000000110000000000000000004c4b40"
+    },
+    {
+      "name": "time_pong",
+      "kind": "time_pong",
+      "fields": {
+        "sessionId": 17,
+        "configId": 0,
+        "t1": 5000000,
+        "t2": 987654321000,
+        "t3": 987654321050
+      },
+      "size": 36,
+      "hex": "02110024000000110000000000000000004c4b40000000e5f4c8f368000000e5f4c8f39a"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "input_wrong_version",
+      "kind": "input",
+      "reason": "version is not 2",
+      "hex": "0102003c0000001100010000020000000000000500000003000000640000001cbe991a143e8000003f4000003f0000003f000000bfc0000001000100"
+    },
+    {
+      "name": "input_length_mismatch",
+      "kind": "input",
+      "reason": "length field differs from message size",
+      "hex": "0202003b0000001100010000020000000000000500000003000000640000001cbe991a143e8000003f4000003f0000003f000000bfc0000001000100"
+    },
+    {
+      "name": "input_truncated",
+      "kind": "input",
+      "reason": "shorter than length field",
+      "hex": "0202003c0000001100010000020000000000000500000003000000640000001cbe991a143e8000003f4000003f0000003f000000bfc00000010001"
+    },
+    {
+      "name": "pen_samples_count_mismatch",
+      "kind": "input",
+      "reason": "count * 40 + 16 differs from length",
+      "hex": "0201003800000011000100000200000000000003000000640000001cbe991a143e8000003f4000003f0000003f000000bfc0000001000100"
+    },
+    {
+      "name": "pen_samples_zero_count",
+      "kind": "input",
+      "reason": "count must be at least 1",
+      "hex": "02010010000000110001000000000000"
+    },
+    {
+      "name": "input_unknown_type",
+      "kind": "input",
+      "reason": "unknown msgType",
+      "hex": "027f000c0000001100010000"
+    },
+    {
+      "name": "video_wrong_version",
+      "kind": "video_header",
+      "reason": "version is not 2",
+      "hex": "0103010000000011000000010000000100000000000005dc00010000000c123456789abc"
+    },
+    {
+      "name": "video_too_short",
+      "kind": "video_header",
+      "reason": "shorter than 36 bytes",
+      "hex": "0203010000000011000000010000000100000000000005dc00010000000c123456789a"
+    },
+    {
+      "name": "video_packet_index_out_of_range",
+      "kind": "video_header",
+      "reason": "packetIndex must be less than packetCount",
+      "hex": "0200020000000011000000020000000e0000019000000320000100030003123456791e3c"
+    }
+  ]
+}

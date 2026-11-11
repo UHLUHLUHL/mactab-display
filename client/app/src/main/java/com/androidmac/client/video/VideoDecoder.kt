@@ -4,161 +4,127 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Handler
 import android.os.HandlerThread
-import android.util.Log
 import android.view.Surface
-import java.util.concurrent.ConcurrentLinkedQueue
+import com.androidmac.client.protocol.DisplayConfig
+import kotlinx.coroutines.CompletableDeferred
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicInteger
 
-/**
- * Holds a NAL unit together with its frame type and presentation timestamp
- * so the decoder can set the correct MediaCodec flags.
- */
-data class NALEntry(val data: ByteArray, val frameType: Byte, val timestamp: Long)
-
-/**
- * H.264 video decoder using MediaCodec async callback mode.
- *
- * Async callback eliminates the 10ms polling loop used in synchronous mode,
- * reducing decode latency by 10–20ms per frame. Input buffers are fed
- * immediately when both a NAL unit and a codec buffer are available.
- */
+/** Complete access units only. All codec calls run on the codec thread. */
 class VideoDecoder(
-    private val width: Int,
-    private val height: Int,
-    private val surface: Surface
+    private val config: DisplayConfig, private val surface: Surface,
+    private val onRendered: () -> Unit, private val onRecovery: (String) -> Unit,
+    private val onFailure: (Throwable) -> Unit
 ) {
+    private val thread = HandlerThread("MacTab-decoder").apply { start() }
+    private val handler = Handler(thread.looper)
     private var codec: MediaCodec? = null
-    private var callbackThread: HandlerThread? = null
+    private val buffers = ArrayDeque<Int>()
+    private data class Entry(val bytes: ByteArray, val pts: Long, val flags: Int)
+    private val queue = ArrayDeque<Entry>()
+    private val pendingPosts = AtomicInteger()
+    @Volatile private var closed = false
+    @Volatile var queueDepth = 0; private set
+    @Volatile var decodedFrames = 0L; private set
+    @Volatile var renderedFrames = 0L; private set
+    private var needsIdr = true
+    private var csdSent = false
+    private var lastPts = 0L
+    private var recoveryPosted = false
+    private val stopped = CompletableDeferred<Unit>()
 
-    // Thread-safe queues for matching NALs with codec input buffers.
-    // When a NAL arrives but no buffer is free → NAL waits in nalQueue.
-    // When a buffer is free but no NAL is ready → index waits in bufferQueue.
-    private val nalQueue = ConcurrentLinkedQueue<NALEntry>()
-    private val bufferQueue = ConcurrentLinkedQueue<Int>()
-
-    // Synchronizes the check-and-act between nalQueue and bufferQueue
-    // to prevent the race where both queues hold items that never meet.
-    private val feedLock = Any()
-
-    companion object {
-        private const val TAG = "VideoDecoder"
-        private const val MIME = "video/avc"
-
-        // Frame type constants matching the Go stream package
-        const val FRAME_TYPE_SPS: Byte = 0x10
-        const val FRAME_TYPE_PPS: Byte = 0x11
-        const val FRAME_TYPE_IDR: Byte = 0x01
-
-        // Max NAL queue depth before dropping P-frames.
-        // At 60fps each queued NAL ≈ 16ms, so 5 items ≈ 80ms max decode lag.
-        private const val MAX_QUEUE_DEPTH = 5
+    suspend fun start() {
+        val ready = CompletableDeferred<Unit>()
+        handler.post { try { createCodec(); ready.complete(Unit) } catch (t: Exception) { ready.completeExceptionally(t) } }
+        ready.await()
     }
-
-    fun start() {
-        val thread = HandlerThread("VideoDecoderCB").apply { start() }
-        callbackThread = thread
-
-        val format = MediaFormat.createVideoFormat(MIME, width, height)
-        // Request low-latency decode if supported (API 30+)
-        try {
-            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-        } catch (_: Exception) {}
-        // Prefer realtime priority
-        try {
-            format.setInteger(MediaFormat.KEY_PRIORITY, 0) // 0 = realtime
-        } catch (_: Exception) {}
-
-        codec = MediaCodec.createDecoderByType(MIME).apply {
-            setCallback(codecCallback, Handler(thread.looper))
-            configure(format, surface, null, 0)
-            start()
-        }
-        Log.d(TAG, "Decoder started (async): ${width}x${height}")
-    }
-
-    private val codecCallback = object : MediaCodec.Callback() {
-        override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
-            synchronized(feedLock) {
-                val entry = nalQueue.poll()
-                if (entry != null) {
-                    feedBuffer(mc, index, entry)
-                } else {
-                    bufferQueue.offer(index)
-                }
+    private fun createCodec() {
+        val info = CodecCatalog.choose(config)
+        val mc = MediaCodec.createByCodecName(info.name)
+        codec = mc
+        mc.setCallback(object : MediaCodec.Callback() {
+            override fun onInputBufferAvailable(c: MediaCodec, index: Int) {
+                if (closed || c !== codec) return
+                buffers.add(index); feed()
             }
-        }
-
-        override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-            try {
-                mc.releaseOutputBuffer(index, true)
-            } catch (e: Exception) {
-                Log.w(TAG, "releaseOutputBuffer: ${e.message}")
+            override fun onOutputBufferAvailable(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                if (closed || c !== codec) return
+                runCatching {
+                    val render = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0
+                    if (render) decodedFrames++
+                    if (render) c.releaseOutputBuffer(index, System.nanoTime()) else c.releaseOutputBuffer(index, false)
+                }.onFailure(onFailure)
             }
-        }
-
-        override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
-            Log.e(TAG, "Codec error: ${e.message}")
-        }
-
-        override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
-            Log.d(TAG, "Output format: $format")
-        }
+            override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) = Unit
+            override fun onError(c: MediaCodec, e: MediaCodec.CodecException) { if (!closed && c === codec) onFailure(e) }
+        }, handler)
+        mc.setOnFrameRenderedListener({ c, _, _ ->
+            if (!closed && c === codec) { renderedFrames++; onRendered() }
+        }, handler)
+        mc.configure(CodecCatalog.format(config, info), surface, null, 0)
+        mc.start()
     }
-
-    private fun feedBuffer(mc: MediaCodec, index: Int, entry: NALEntry) {
-        try {
-            val buf = mc.getInputBuffer(index) ?: return
-            buf.clear()
-            buf.put(entry.data)
-            val flags = when (entry.frameType) {
-                FRAME_TYPE_SPS, FRAME_TYPE_PPS -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
-                else -> 0
+    fun submit(frame: EncodedFrame) {
+        if (closed) return
+        if (pendingPosts.incrementAndGet() > 4) {
+            pendingPosts.decrementAndGet()
+            synchronized(this) {
+                if (!recoveryPosted) { recoveryPosted = true; handler.post { restart("decoder_backlog"); synchronized(this) { recoveryPosted = false } } }
             }
-            mc.queueInputBuffer(index, 0, entry.data.size, entry.timestamp, flags)
-        } catch (e: Exception) {
-            Log.w(TAG, "feedBuffer: ${e.message}")
-        }
-    }
-
-    /**
-     * Submit a NAL unit for decoding. If an input buffer is already
-     * waiting, the NAL is fed immediately (zero queue delay).
-     *
-     * When the NAL queue exceeds MAX_QUEUE_DEPTH, P-frames are dropped
-     * to prevent unbounded latency buildup. SPS/PPS/IDR frames are
-     * never dropped since they're required for decoder recovery.
-     */
-    fun submitNAL(data: ByteArray, frameType: Byte, timestamp: Long) {
-        val mc = codec ?: return
-
-        // Drop P-frames if decoder is falling behind to cap latency
-        if (nalQueue.size > MAX_QUEUE_DEPTH &&
-            frameType != FRAME_TYPE_SPS &&
-            frameType != FRAME_TYPE_PPS &&
-            frameType != FRAME_TYPE_IDR) {
             return
         }
-
-        val entry = NALEntry(data, frameType, timestamp)
-        synchronized(feedLock) {
-            val idx = bufferQueue.poll()
-            if (idx != null) {
-                feedBuffer(mc, idx, entry)
-            } else {
-                nalQueue.offer(entry)
-            }
+        handler.post {
+            pendingPosts.decrementAndGet()
+            if (!closed) runCatching { enqueue(frame) }.onFailure(onFailure)
         }
     }
-
-    fun stop() {
+    private fun enqueue(frame: EncodedFrame) {
+        if (queue.count { it.flags == 0 } >= 3) { restart("decoder_queue"); return }
+        if (needsIdr && frame.frameType != 1) return
+        val hevc = config.codec == "hevc"
+        val nals = AnnexB.split(frame.data)
+        val params = nals.filter { AnnexB.type(it, hevc) in if (hevc) listOf(32, 33, 34) else listOf(7, 8) }
+        if (!csdSent) {
+            val types = params.map { AnnexB.type(it, hevc) }.toSet()
+            require(types.containsAll(if (hevc) listOf(32, 33, 34) else listOf(7, 8))) { "IDR parameter sets missing" }
+            queue.add(Entry(join(params), 0, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)); csdSent = true
+        }
+        val picture = nals.filter { it !in params }
+        require(picture.isNotEmpty())
+        needsIdr = false
+        lastPts = maxOf(lastPts + 1, frame.captureTimeUs)
+        queue.add(Entry(join(picture), lastPts, 0))
+        feed()
+    }
+    private fun join(parts: List<ByteArray>) = ByteArrayOutputStream().apply { parts.forEach { write(it) } }.toByteArray()
+    private fun feed() {
+        val c = codec ?: return
         try {
-            codec?.stop()
-            codec?.release()
-        } catch (_: Exception) {}
-        codec = null
-        callbackThread?.quitSafely()
-        callbackThread = null
-        nalQueue.clear()
-        bufferQueue.clear()
-        Log.d(TAG, "Decoder stopped")
+            while (buffers.isNotEmpty() && queue.isNotEmpty()) {
+                val index = buffers.removeFirst(); val entry = queue.removeFirst()
+                val b = checkNotNull(c.getInputBuffer(index))
+                require(b.capacity() >= entry.bytes.size) { "Access unit exceeds decoder input buffer" }
+                b.clear(); b.put(entry.bytes)
+                c.queueInputBuffer(index, 0, entry.bytes.size, entry.pts, entry.flags)
+            }
+            queueDepth = queue.count { it.flags == 0 }
+        } catch (e: Exception) { onFailure(e) }
+    }
+    private fun restart(reason: String) {
+        if (closed) return
+        try {
+            releaseCodec(); needsIdr = true; csdSent = false; createCodec(); onRecovery(reason)
+        } catch (e: Exception) { onFailure(e) }
+    }
+    private fun releaseCodec() {
+        val old = codec; codec = null
+        runCatching { old?.stop() }; runCatching { old?.release() }
+        buffers.clear(); queue.clear(); queueDepth = 0
+    }
+    suspend fun stopAndWait() { stop(); stopped.await() }
+    fun stop() {
+        if (closed) return
+        closed = true
+        handler.post { releaseCodec(); stopped.complete(Unit); thread.quitSafely() }
     }
 }

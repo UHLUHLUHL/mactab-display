@@ -1,79 +1,34 @@
 package com.androidmac.client.control
 
-import com.androidmac.client.protocol.ClientHello
-import com.androidmac.client.protocol.ClientReady
-import com.androidmac.client.protocol.ScreenInfo
-import com.androidmac.client.protocol.ServerHello
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.PrintWriter
+import java.io.BufferedWriter
+import java.net.InetSocketAddress
 import java.net.Socket
 
+/** One reader and one FIFO writer, both on IO dispatchers. Close interrupts blocked IO. */
 class ControlClient {
-    private var socket: Socket? = null
-    private var writer: PrintWriter? = null
-    private var reader: BufferedReader? = null
-
-    /**
-     * Connect to the server and perform the handshake.
-     * @param width  Requested display width (may be scaled from native resolution)
-     * @param height Requested display height (must maintain aspect ratio)
-     * @param dpi    Display DPI
-     * @param connectionType "wifi" or "usb"
-     * @param bitrate Requested bitrate in bps (0 = server default)
-     */
-    suspend fun connect(
-        host: String,
-        port: Int,
-        width: Int,
-        height: Int,
-        dpi: Int,
-        connectionType: String = "wifi",
-        bitrate: Int = 0
-    ): ServerHello = withContext(Dispatchers.IO) {
-        val sock = Socket(host, port)
-        sock.tcpNoDelay = true
-        socket = sock
-
-        val w = PrintWriter(sock.getOutputStream(), true)
-        val r = BufferedReader(InputStreamReader(sock.getInputStream()))
-        writer = w
-        reader = r
-
-        val hello = ClientHello(
-            device = android.os.Build.MODEL,
-            screen = ScreenInfo(width, height, dpi),
-            capabilities = listOf("touch", "pen", "pressure"),
-            codecs = listOf("h264"),
-            connectionType = connectionType,
-            bitrate = bitrate
-        )
-        w.println(hello.toJson())
-
-        val response = r.readLine() ?: throw Exception("Server closed connection")
-        ServerHello.fromJson(response)
+    private val socket = Socket()
+    private lateinit var reader: BufferedReader
+    private lateinit var writer: BufferedWriter
+    fun connect(host: String, port: Int) {
+        socket.connect(InetSocketAddress(host, port), 4000)
+        socket.tcpNoDelay = true
+        reader = socket.getInputStream().bufferedReader(Charsets.UTF_8)
+        writer = socket.getOutputStream().bufferedWriter(Charsets.UTF_8)
     }
-
-    /**
-     * Send ClientReady message to the server with the actual UDP port.
-     * For USB mode, pass udpPort=0 (video uses TCP instead).
-     */
-    suspend fun sendReady(udpPort: Int) = withContext(Dispatchers.IO) {
-        val w = writer ?: throw IllegalStateException("Not connected")
-        w.println(ClientReady(udpPort).toJson())
-    }
-
-    fun getSocket(): Socket? = socket
-
-    fun disconnect() {
-        try {
-            socket?.close()
-        } catch (_: Exception) {
+    fun read(): JSONObject {
+        val line = StringBuilder()
+        while (line.length < 65536) {
+            val c = reader.read()
+            check(c >= 0) { "맥과의 연결이 종료됐습니다" }
+            if (c == 10) return JSONObject(line.toString())
+            line.append(c.toChar())
         }
-        socket = null
-        writer = null
-        reader = null
+        error("제어 메시지가 너무 큽니다")
     }
+    fun send(message: JSONObject) {
+        writer.write(message.toString()); writer.newLine(); writer.flush()
+    }
+    fun close() { runCatching { socket.close() } }
 }

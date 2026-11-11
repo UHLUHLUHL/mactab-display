@@ -1,0 +1,159 @@
+package tablet
+
+import (
+	"fmt"
+	"math"
+	"reflect"
+	"testing"
+
+	"github.com/luke/android-mac/server/internal/protov2"
+)
+
+func near(a, b float64) bool { return math.Abs(a-b) < 1e-6 }
+
+func TestMapperArea(t *testing.T) {
+	m := Mapper{Display: Rect{X: -1512, Y: 0, Width: 1512, Height: 982}, Area: Area{X: 0.5, Y: 0.25, Width: 0.5, Height: 0.5}}
+	x, y, ok := m.Map(0, 0)
+	if !ok || !near(x, -756) || !near(y, 245.5) {
+		t.Fatalf("top-left: %v %v %v", x, y, ok)
+	}
+	x, y, _ = m.Map(0.5, 0.5)
+	if !near(x, -378) || !near(y, 491) {
+		t.Fatalf("centre: %v %v", x, y)
+	}
+	// Bottom-right edge stays on this display.
+	x, y, _ = Mapper{Display: Rect{Width: 100, Height: 50}, Area: FullArea}.Map(1, 1)
+	if x >= 100 || y >= 50 || x < 99.9 || y < 49.9 {
+		t.Fatalf("edge: %v %v", x, y)
+	}
+	// Out-of-range input is clamped, NaN is rejected.
+	x, _, _ = Mapper{Display: Rect{Width: 100, Height: 50}, Area: FullArea}.Map(-0.5, 0)
+	if x != 0 {
+		t.Fatalf("clamp: %v", x)
+	}
+	if _, _, ok := m.Map(float32(math.NaN()), 0); ok {
+		t.Fatal("NaN accepted")
+	}
+}
+
+func TestAreaValid(t *testing.T) {
+	for _, c := range []struct {
+		a  Area
+		ok bool
+	}{
+		{FullArea, true},
+		{Area{0.5, 0.5, 0.5, 0.5}, true},
+		{Area{0.6, 0, 0.5, 1}, false},
+		{Area{0, 0, 0, 1}, false},
+		{Area{-0.1, 0, 0.5, 1}, false},
+	} {
+		if c.a.Valid() != c.ok {
+			t.Errorf("%+v valid=%v", c.a, !c.ok)
+		}
+	}
+}
+
+func TestPressureCurve(t *testing.T) {
+	if v := LinearPressure.Apply(0.25, true); !near(v, 0.25) {
+		t.Fatalf("linear %v", v)
+	}
+	if v := (PressureCurve{Gamma: 0.5}).Apply(0.25, true); !near(v, 0.5) {
+		t.Fatalf("gamma %v", v)
+	}
+	if v := LinearPressure.Apply(1.7, true); v != 1 {
+		t.Fatalf("clamp %v", v)
+	}
+	if v := LinearPressure.Apply(0.8, false); v != 0 {
+		t.Fatalf("hover %v", v)
+	}
+	if v := LinearPressure.Apply(float32(math.NaN()), true); v != 1 {
+		t.Fatalf("unreported %v", v)
+	}
+}
+
+func TestTilt(t *testing.T) {
+	tx, ty := Tilt(0, 1)
+	if !near(tx, 0) || !near(ty, 0) {
+		t.Fatalf("upright %v %v", tx, ty)
+	}
+	tx, ty = Tilt(math.Pi/2, math.Pi/2) // fully toward the right
+	if !near(tx, 1) || !near(ty, 0) {
+		t.Fatalf("right %v %v", tx, ty)
+	}
+	tx, ty = Tilt(math.Pi/6, 0) // 30° toward the top
+	if !near(tx, 0) || !near(ty, -0.5) {
+		t.Fatalf("top %v %v", tx, ty)
+	}
+	tx, ty = Tilt(float32(math.NaN()), 0)
+	if tx != 0 || ty != 0 {
+		t.Fatalf("missing %v %v", tx, ty)
+	}
+}
+
+type postRec struct{ got []string }
+
+func (r *postRec) Proximity(enter bool, tool byte) {
+	r.got = append(r.got, fmt.Sprintf("prox:%v:%d", enter, tool))
+}
+
+func (r *postRec) Point(p Point) {
+	kind := [...]string{"hover", "down", "drag", "up"}[p.Kind]
+	r.got = append(r.got, fmt.Sprintf("%s:%.0f,%.0f:p%.2f:b%d:t%d", kind, p.X, p.Y, p.Pressure, p.Buttons, p.Tool))
+}
+
+func ps(x, y, pressure float32, contact bool, tool, buttons byte) protov2.PenSample {
+	s := protov2.PenSample{X: x, Y: y, Pressure: pressure, ToolType: tool, Buttons: buttons,
+		Tilt: float32(math.NaN()), Orientation: float32(math.NaN())}
+	if contact {
+		s.Flags = protov2.SampleContact
+	}
+	return s
+}
+
+func TestSinkStroke(t *testing.T) {
+	r := &postRec{}
+	k := NewSink(r, Mapper{Display: Rect{Width: 1000, Height: 500}, Area: FullArea}, LinearPressure)
+	pen := protov2.ToolPen
+	k.ProximityIn(ps(0.1, 0.1, 0, false, pen, 0))
+	k.Move(ps(0.2, 0.2, 0, false, pen, 0))
+	k.Down(ps(0.2, 0.2, 0.5, true, pen, 0))
+	k.Move(ps(0.3, 0.2, 0.75, true, pen, 0))
+	k.Up(ps(0.3, 0.2, 0, false, pen, 0))
+	k.Up(ps(0.3, 0.2, 0, false, pen, 0)) // second up is a no-op
+	k.ProximityOut(ps(0.3, 0.2, 0, false, pen, 0))
+	want := []string{
+		"prox:true:1",
+		"hover:100,50:p0.00:b0:t1",
+		"hover:200,100:p0.00:b0:t1",
+		"down:200,100:p0.50:b1:t1",
+		"drag:300,100:p0.75:b1:t1",
+		"up:300,100:p0.00:b0:t1",
+		"prox:false:1",
+	}
+	if !reflect.DeepEqual(r.got, want) {
+		t.Fatalf("got  %v\nwant %v", r.got, want)
+	}
+}
+
+func TestSinkEraserAndButtons(t *testing.T) {
+	r := &postRec{}
+	k := NewSink(r, Mapper{Display: Rect{Width: 100, Height: 100}, Area: FullArea}, LinearPressure)
+	k.ProximityIn(ps(0.5, 0.5, 0, false, protov2.ToolPen, 0))
+	k.Buttons(ps(0.5, 0.5, 0, false, protov2.ToolPen, 1))               // side button pressed
+	k.Down(ps(0.5, 0.5, 1, true, protov2.ToolEraser, 0))                // flipped to the eraser
+	k.Cancel(ps(0.5, 0.5, 1, true, protov2.ToolEraser, 0))              // cancel lifts like up
+	k.Move(ps(float32(math.NaN()), 0, 0, false, protov2.ToolEraser, 0)) // NaN keeps last position
+	want := []string{
+		"prox:true:1",
+		"hover:50,50:p0.00:b0:t1",
+		"hover:50,50:p0.00:b2:t1",
+		"prox:false:1",
+		"prox:true:2",
+		"down:50,50:p1.00:b1:t2",
+		"up:50,50:p0.00:b0:t2",
+		"hover:50,50:p0.00:b0:t2",
+	}
+	if !reflect.DeepEqual(r.got, want) {
+		t.Fatalf("got  %v\nwant %v", r.got, want)
+	}
+}

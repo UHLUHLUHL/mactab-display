@@ -14,12 +14,18 @@ type Service struct {
 // NewService registers a new mDNS service on the local network with the given
 // instance name and port. The service is discoverable immediately after creation.
 func NewService(instanceName string, port int) (*Service, error) {
+	return NewServiceTXT(instanceName, port, []string{"version=1.0"})
+}
+
+// NewServiceTXT is NewService with explicit TXT records. Protocol v2
+// servers advertise "proto=2"; v2 tablets skip services without it.
+func NewServiceTXT(instanceName string, port int, txt []string) (*Service, error) {
 	server, err := zeroconf.Register(
 		instanceName,
 		ServiceType,
 		"local.",
 		port,
-		[]string{"version=1.0"},
+		txt,
 		nil,
 	)
 	if err != nil {

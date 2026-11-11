@@ -1,0 +1,159 @@
+package tablet
+
+import "github.com/luke/android-mac/server/internal/protov2"
+
+// PointKind is the kind of tablet pointer event to post.
+type PointKind int
+
+const (
+	PointHover PointKind = iota // mouse moved, pen not touching
+	PointDown                   // left mouse down
+	PointDrag                   // left mouse dragged
+	PointUp                     // left mouse up
+)
+
+// Point is one tablet pointer event in global display points.
+type Point struct {
+	Kind         PointKind
+	X, Y         float64
+	Pressure     float64 // 0..1, after the curve
+	TiltX, TiltY float64 // −1..1
+	Buttons      uint32  // tablet button mask: bit0 tip, bit1 lower, bit2 upper
+	Tool         byte    // protov2.ToolPen or protov2.ToolEraser
+}
+
+// Poster posts tablet events to the OS. The CoreGraphics implementation
+// is CGPoster; tests use a recorder.
+type Poster interface {
+	Proximity(enter bool, tool byte)
+	Point(p Point)
+}
+
+// Sink implements pen.Sink by converting samples and posting tablet
+// events. Like pen.Processor it is not safe for concurrent use.
+type Sink struct {
+	post   Poster
+	mapper Mapper
+	curve  PressureCurve
+
+	tool    byte // tool in proximity, 0 = none
+	down    bool
+	buttons byte // protov2 button bits of the last state
+	x, y    float64
+	havePos bool
+}
+
+// NewSink returns a sink that maps input onto mapper.Display.
+func NewSink(post Poster, mapper Mapper, curve PressureCurve) *Sink {
+	return &Sink{post: post, mapper: mapper, curve: curve}
+}
+
+// SetMapper changes the target display or area, e.g. after configure.
+// The caller applies it only while no stroke is down (protocol v2 6.3).
+func (k *Sink) SetMapper(m Mapper) { k.mapper = m }
+
+// SetCurve changes the pressure curve.
+func (k *Sink) SetCurve(c PressureCurve) { k.curve = c }
+
+func (k *Sink) ProximityIn(s protov2.PenSample) {
+	k.enter(s.ToolType)
+	k.buttons = s.Buttons
+	k.point(PointHover, s)
+}
+
+func (k *Sink) ProximityOut(s protov2.PenSample) {
+	if k.down {
+		k.point(PointUp, s)
+	}
+	if k.tool != 0 {
+		k.post.Proximity(false, k.tool)
+		k.tool = 0
+	}
+	k.buttons = 0
+}
+
+func (k *Sink) Down(s protov2.PenSample) {
+	k.enter(s.ToolType)
+	k.buttons = s.Buttons
+	k.down = true
+	k.point(PointDown, s)
+}
+
+func (k *Sink) Move(s protov2.PenSample) {
+	switch {
+	case k.down && s.Contact():
+		k.point(PointDrag, s)
+	case !k.down && !s.Contact():
+		k.enter(s.ToolType)
+		k.point(PointHover, s)
+	}
+	// Contact while up, or hover while down, cannot be expressed as one
+	// event; the processor does not emit either.
+}
+
+func (k *Sink) Up(s protov2.PenSample) { k.release(s) }
+
+// Cancel lifts the pen at s. CoreGraphics has no cancel event, so this is
+// an up; the processor passes the last accepted position.
+func (k *Sink) Cancel(s protov2.PenSample) { k.release(s) }
+
+func (k *Sink) Buttons(s protov2.PenSample) {
+	k.buttons = s.Buttons
+	if k.tool == 0 {
+		return
+	}
+	if k.down {
+		k.point(PointDrag, s)
+	} else {
+		k.point(PointHover, s)
+	}
+}
+
+func (k *Sink) release(s protov2.PenSample) {
+	if !k.down {
+		return
+	}
+	k.point(PointUp, s)
+	k.down = false
+}
+
+// enter puts tool in proximity, leaving first if another tool was in
+// proximity (S Pen flipped to its eraser end, for example).
+func (k *Sink) enter(tool byte) {
+	if tool != protov2.ToolEraser {
+		tool = protov2.ToolPen
+	}
+	if k.tool == tool {
+		return
+	}
+	if k.tool != 0 {
+		k.post.Proximity(false, k.tool)
+	}
+	k.post.Proximity(true, tool)
+	k.tool = tool
+}
+
+func (k *Sink) point(kind PointKind, s protov2.PenSample) {
+	if x, y, ok := k.mapper.Map(s.X, s.Y); ok {
+		k.x, k.y, k.havePos = x, y, true
+	} else if !k.havePos {
+		return // nothing sensible to post yet
+	}
+	contact := kind == PointDown || kind == PointDrag
+	p := Point{Kind: kind, X: k.x, Y: k.y, Tool: k.tool}
+	if p.Tool == 0 {
+		p.Tool = protov2.ToolPen
+	}
+	if contact {
+		p.Pressure = k.curve.Apply(s.Pressure, true)
+		p.Buttons |= 1
+	}
+	p.TiltX, p.TiltY = Tilt(s.Tilt, s.Orientation)
+	if k.buttons&1 != 0 {
+		p.Buttons |= 1 << 1
+	}
+	if k.buttons&2 != 0 {
+		p.Buttons |= 1 << 2
+	}
+	k.post.Point(p)
+}

@@ -3,72 +3,44 @@ package com.androidmac.client.discovery
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
-import android.util.Log
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 
 data class DiscoveredServer(val name: String, val host: String, val port: Int)
 
 class NsdDiscovery(context: Context) {
-    private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
-
-    companion object {
-        private const val TAG = "NsdDiscovery"
-        private const val SERVICE_TYPE = "_androidmac._tcp."
-    }
-
+    private val manager = context.getSystemService(NsdManager::class.java)
+    @Suppress("DEPRECATION")
     fun discover(): Flow<DiscoveredServer> = callbackFlow {
-        val resolveListener = object : NsdManager.ResolveListener {
-            override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                Log.e(TAG, "Resolve failed: $errorCode")
-            }
-
-            override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-                val server = DiscoveredServer(
-                    name = serviceInfo.serviceName,
-                    host = serviceInfo.host.hostAddress ?: "",
-                    port = serviceInfo.port
-                )
-                Log.d(TAG, "Resolved server: $server")
-                trySend(server)
-            }
-        }
-
-        val discoveryListener = object : NsdManager.DiscoveryListener {
-            override fun onDiscoveryStarted(serviceType: String) {
-                Log.d(TAG, "Discovery started")
-            }
-
-            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                Log.d(TAG, "Service found: ${serviceInfo.serviceName}")
-                nsdManager.resolveService(serviceInfo, resolveListener)
-            }
-
-            override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                Log.d(TAG, "Service lost: ${serviceInfo.serviceName}")
-            }
-
-            override fun onDiscoveryStopped(serviceType: String) {
-                Log.d(TAG, "Discovery stopped")
-            }
-
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                Log.e(TAG, "Start discovery failed: $errorCode")
-            }
-
-            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
-                Log.e(TAG, "Stop discovery failed: $errorCode")
+        // API 33 resolution is serialized; sharing one listener for concurrent requests fails.
+        val queue = Channel<NsdServiceInfo>(16)
+        val resolver = launch {
+            for (service in queue) {
+                val resolved = suspendCancellableCoroutine<NsdServiceInfo?> { c ->
+                    manager.resolveService(service, object : NsdManager.ResolveListener {
+                        override fun onResolveFailed(info: NsdServiceInfo, code: Int) { if (c.isActive) c.resume(null) }
+                        override fun onServiceResolved(info: NsdServiceInfo) { if (c.isActive) c.resume(info) }
+                    })
+                } ?: continue
+                if (resolved.attributes["proto"]?.toString(Charsets.UTF_8) != "2") continue
+                val address = resolved.host?.hostAddress ?: continue
+                trySend(DiscoveredServer(resolved.serviceName, address, resolved.port))
             }
         }
-
-        nsdManager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
-
-        awaitClose {
-            try {
-                nsdManager.stopServiceDiscovery(discoveryListener)
-            } catch (_: Exception) {
-            }
+        val listener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(type: String) = Unit
+            override fun onDiscoveryStopped(type: String) = Unit
+            override fun onServiceFound(info: NsdServiceInfo) { queue.trySend(info) }
+            override fun onServiceLost(info: NsdServiceInfo) = Unit
+            override fun onStartDiscoveryFailed(type: String, code: Int) { close(IllegalStateException("mDNS: $code")) }
+            override fun onStopDiscoveryFailed(type: String, code: Int) = Unit
         }
+        manager.discoverServices("_androidmac._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
+        awaitClose { resolver.cancel(); queue.close(); runCatching { manager.stopServiceDiscovery(listener) } }
     }
 }

@@ -1,225 +1,140 @@
 package com.androidmac.client
 
 import android.annotation.SuppressLint
-import android.content.ComponentName
-import android.content.Context
-import android.content.Intent
-import android.content.ServiceConnection
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.os.Bundle
-import android.os.IBinder
-import android.util.Log
-import android.view.MotionEvent
-import android.view.SurfaceHolder
-import android.view.SurfaceView
-import android.view.View
-import android.view.WindowInsets
-import android.view.WindowInsetsController
+import android.view.*
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
-import com.androidmac.client.service.DisplayService
-import com.androidmac.client.touch.TouchEvent
-import com.androidmac.client.video.VideoDecoder
-import kotlin.math.cos
-import kotlin.math.sin
+import androidx.core.view.doOnLayout
+import com.androidmac.client.protocol.DisplayConfig
+import com.androidmac.client.protocol.Rect
+import com.androidmac.client.service.DisplaySession
+import kotlinx.coroutines.suspendCancellableCoroutine
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlin.coroutines.resume
+import kotlin.math.roundToInt
 
-/**
- * DisplayActivity 負責視訊解碼與畫面顯示。
- * 所有連線狀態由 DisplayService 管理，Activity 透過綁定 Service 接收 NAL 資料。
- */
-class DisplayActivity : AppCompatActivity() {
-
-    companion object {
-        private const val TAG = "DisplayActivity"
-    }
-
-    private lateinit var surfaceView: SurfaceView
-    private var videoDecoder: VideoDecoder? = null
-
-    private var videoWidth: Int = 0
-    private var videoHeight: Int = 0
-
-    // Service 綁定
-    private var displayService: DisplayService? = null
-    private var serviceBound = false
-
-    private val serviceConnection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            val service = (binder as DisplayService.LocalBinder).getService()
-            displayService = service
-            serviceBound = true
-            Log.d(TAG, "Bound to DisplayService")
-
-            // 註冊影像回呼
-            service.videoCallback = object : DisplayService.VideoCallback {
-                override fun onNAL(data: ByteArray, frameType: Byte, timestamp: Long) {
-                    videoDecoder?.submitNAL(data, frameType, timestamp)
-                }
-            }
-
-            // 註冊斷線回呼
-            service.disconnectCallback = object : DisplayService.DisconnectCallback {
-                override fun onDisconnected() {
-                    runOnUiThread { finish() }
-                }
-            }
-
-            // 設定觸控處理
-            setupTouchHandling()
-        }
-
-        override fun onServiceDisconnected(name: ComponentName?) {
-            displayService = null
-            serviceBound = false
-            Log.d(TAG, "Disconnected from DisplayService")
-            finish()
-        }
-    }
+class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
+    private lateinit var root: FrameLayout
+    private lateinit var surface: SurfaceView
+    private lateinit var statusText: TextView
+    private lateinit var pad: PadView
+    private var session: DisplaySession? = null
+    private var config: DisplayConfig? = null
+    private var started = false
+    private var failure = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_display)
-
-        enterImmersiveMode()
-
-        videoWidth = intent.getIntExtra("width", 1920)
-        videoHeight = intent.getIntExtra("height", 1080)
-
-        Log.d(TAG, "Display config: ${videoWidth}x${videoHeight}")
-
-        surfaceView = findViewById(R.id.surfaceView)
-        surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) {
-                startDecoder(holder)
-            }
-
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
-
-            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                stopDecoder()
-            }
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window.insetsController?.apply {
+            hide(WindowInsets.Type.systemBars()); systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+        root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        surface = SurfaceView(this)
+        root.addView(surface, FrameLayout.LayoutParams(-1, -1))
+        pad = PadView(); root.addView(pad, FrameLayout.LayoutParams(-1, -1))
+        statusText = TextView(this).apply { setTextColor(Color.LTGRAY); textSize = 13f; setPadding(20, 12, 20, 12); text = "연결 준비 중" }
+        root.addView(statusText, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
+        root.addView(Button(this).apply { text = "연결 종료"; setOnClickListener { session?.close(); finish() } },
+            FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END))
+        setContentView(root)
+        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> if (config != null && session?.pen?.contact != true) layoutConfig() }
+        surface.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) { root.doOnLayout { startSession() } }
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+            override fun surfaceDestroyed(holder: SurfaceHolder) { session?.close() }
         })
-
-        // 綁定 DisplayService
-        val intent = Intent(this, DisplayService::class.java)
-        bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
     }
-
-    private fun enterImmersiveMode() {
-        window.insetsController?.let { controller ->
-            controller.hide(WindowInsets.Type.systemBars())
-            controller.systemBarsBehavior =
-                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        }
-        @Suppress("DEPRECATION")
-        window.decorView.systemUiVisibility = (
-            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                or View.SYSTEM_UI_FLAG_FULLSCREEN
-                or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-            )
+    private fun isStylus(event: MotionEvent) = (0 until event.pointerCount).any {
+        event.getToolType(it) == MotionEvent.TOOL_TYPE_STYLUS || event.getToolType(it) == MotionEvent.TOOL_TYPE_ERASER
     }
-
-    private fun startDecoder(holder: SurfaceHolder) {
-        val decoder = VideoDecoder(videoWidth, videoHeight, holder.surface)
-        decoder.start()
-        videoDecoder = decoder
-        Log.d(TAG, "Decoder started (async callback)")
-
-        // 注入快取的 SPS/PPS，讓解碼器在下一個 IDR 到來時立即恢復畫面
-        // （例如鎖屏解鎖後 Surface 重建的場景）
-        displayService?.cachedSPS?.let { sps ->
-            decoder.submitNAL(sps, VideoDecoder.FRAME_TYPE_SPS, 0)
-            Log.d(TAG, "Injected cached SPS (${sps.size} bytes)")
-        }
-        displayService?.cachedPPS?.let { pps ->
-            decoder.submitNAL(pps, VideoDecoder.FRAME_TYPE_PPS, 0)
-            Log.d(TAG, "Injected cached PPS (${pps.size} bytes)")
-        }
+    /** Stylus must reach the complete drawing area, including beneath the status/exit overlay. */
+    private fun routeStylus(event: MotionEvent, touch: Boolean) {
+        if (touch) pad.requestUnbufferedDispatch(event)
+        val local = MotionEvent.obtain(event)
+        val location = IntArray(2); pad.getLocationInWindow(location)
+        local.offsetLocation(-location[0].toFloat(), -location[1].toFloat())
+        try { session?.pen?.onEvent(local) } finally { local.recycle() }
+        if (session?.pen?.contact != true) layoutConfig()
     }
-
-    private fun stopDecoder() {
-        videoDecoder?.stop()
-        videoDecoder = null
-        Log.d(TAG, "Decoder stopped")
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (session?.pen?.enabled == true && isStylus(event)) { routeStylus(event, true); return true }
+        return super.dispatchTouchEvent(event)
     }
-
-    @SuppressLint("ClickableViewAccessibility")
-    private fun setupTouchHandling() {
-        surfaceView.setOnTouchListener { view, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
-                    val idx = event.actionIndex
-                    sendTouchEvent(view, event, idx, TouchEvent.ACTION_DOWN)
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    for (i in 0 until event.pointerCount) {
-                        sendTouchEvent(view, event, i, TouchEvent.ACTION_MOVE)
-                    }
-                }
-                MotionEvent.ACTION_CANCEL -> {
-                    for (i in 0 until event.pointerCount) {
-                        sendTouchEvent(view, event, i, TouchEvent.ACTION_UP)
-                    }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
-                    val idx = event.actionIndex
-                    sendTouchEvent(view, event, idx, TouchEvent.ACTION_UP)
-                }
-            }
-            true
-        }
+    // Hover arrives here before any view. Routing it at this level keeps it from being split by child views
+    // (the overlay would otherwise receive the hover and the pad a HOVER_EXIT).
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (session?.pen?.enabled == true && isStylus(event)) { routeStylus(event, false); return true }
+        return super.dispatchGenericMotionEvent(event)
     }
-
-    private fun sendTouchEvent(view: View, event: MotionEvent, index: Int, action: Byte) {
-        val touchType = when (event.getToolType(index)) {
-            MotionEvent.TOOL_TYPE_STYLUS -> TouchEvent.TYPE_PEN
-            else -> TouchEvent.TYPE_FINGER
-        }
-
-        val (tiltX, tiltY) = if (event.getToolType(index) == MotionEvent.TOOL_TYPE_STYLUS) {
-            val tilt = event.getAxisValue(MotionEvent.AXIS_TILT, index)
-            val orientation = event.getAxisValue(MotionEvent.AXIS_ORIENTATION, index)
-            Pair(
-                (sin(orientation.toDouble()) * sin(tilt.toDouble())).toFloat(),
-                (cos(orientation.toDouble()) * sin(tilt.toDouble())).toFloat()
-            )
-        } else {
-            Pair(0f, 0f)
-        }
-
-        val touchEvent = TouchEvent(
-            type = touchType,
-            action = action,
-            x = (event.getX(index) / view.width.toFloat()).coerceIn(0f, 1f),
-            y = (event.getY(index) / view.height.toFloat()).coerceIn(0f, 1f),
-            pressure = event.getPressure(index).coerceIn(0f, 1f),
-            tiltX = tiltX,
-            tiltY = tiltY,
-            pointerId = event.getPointerId(index),
-            timestamp = System.currentTimeMillis()
-        )
-
-        displayService?.sendTouchEvent(touchEvent)
+    private fun startSession() {
+        if (started || isFinishing) return
+        started = true
+        session = DisplaySession(this, this).also { it.start(intent.getStringExtra("host") ?: "", intent.getIntExtra("port", 9000)) }
     }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        stopDecoder()
-        if (serviceBound) {
-            // 清除回呼避免 leak
-            displayService?.videoCallback = null
-            displayService?.disconnectCallback = null
-            unbindService(serviceConnection)
-            serviceBound = false
-        }
-        Log.d(TAG, "DisplayActivity destroyed")
+    override fun panel(): JSONObject {
+        val d = display!!; val mode = d.mode
+        return JSONObject().put("width", mode.physicalWidth).put("height", mode.physicalHeight)
+            .put("refreshRates", JSONArray(d.supportedModes.filter { it.physicalWidth == mode.physicalWidth && it.physicalHeight == mode.physicalHeight }
+                .map { it.refreshRate.toDouble() }.distinct())).put("currentRefresh", d.refreshRate.toDouble())
     }
+    override fun panelRate() = display?.refreshRate ?: 0f
+    override suspend fun prepare(config: DisplayConfig): Surface {
+        check(surface.holder.surface.isValid) { "표시 Surface가 준비되지 않았습니다" }
+        this.config = config
+        layoutConfig()
+        requestRate(if (config.hasVideo) config.fps.toFloat() else 120f)
+        // Apply layout before declaring ready so input and visible content use the same rectangle.
+        suspendCancellableCoroutine<Unit> { c -> root.doOnLayout { if (c.isActive) c.resume(Unit) } }
+        return surface.holder.surface
+    }
+    private fun layoutConfig() {
+        val c = config ?: return
+        if (root.width <= 0 || root.height <= 0) return
+        val rect = if (c.hasVideo) c.videoRect(root.width, root.height) else Rect(0f, 0f, root.width.toFloat(), root.height.toFloat())
+        val lp = surface.layoutParams as FrameLayout.LayoutParams
+        val w = rect.width.roundToInt(); val h = rect.height.roundToInt()
+        val x = rect.x.roundToInt(); val y = rect.y.roundToInt()
+        if (lp.width != w || lp.height != h || lp.leftMargin != x || lp.topMargin != y) {
+            lp.width = w; lp.height = h; lp.leftMargin = x; lp.topMargin = y; surface.layoutParams = lp
+        }
+        if (c.hasVideo) surface.holder.setFixedSize(c.width, c.height)
+        val inputRect = c.inputRect(root.width, root.height)
+        session?.pen?.rect = inputRect
+        pad.area = if (c.hasVideo) null else inputRect; pad.invalidate()
+    }
+    private fun requestRate(fps: Float) {
+        val d = display ?: return
+        val current = d.mode
+        val modes = d.supportedModes.filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
+        val chosen = modes.filter { it.refreshRate >= fps - 0.5f }.minByOrNull { it.refreshRate } ?: modes.maxByOrNull { it.refreshRate }
+        window.attributes = window.attributes.apply { preferredDisplayModeId = chosen?.modeId ?: 0; preferredRefreshRate = fps }
+        surface.holder.surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, Surface.CHANGE_FRAME_RATE_ALWAYS)
+    }
+    override fun status(text: String) { if (!failure) statusText.text = text }
+    override fun failed(message: String) { failure = true; statusText.text = "연결 종료 · $message" }
+    override fun onStop() { session?.close(); if (!isFinishing) finish(); super.onStop() }
+    override fun onDestroy() { session?.close(); super.onDestroy() }
 
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) {
-            enterImmersiveMode()
+    private inner class PadView : View(this@DisplayActivity) {
+        var area: Rect? = null
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(59, 72, 93); strokeWidth = 2f; style = Paint.Style.STROKE }
+        override fun onDraw(canvas: Canvas) {
+            area?.let { canvas.drawColor(Color.rgb(10, 13, 19)); canvas.drawRect(it.x + 1, it.y + 1, it.x + it.width - 1, it.y + it.height - 1, paint) }
+        }
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            requestUnbufferedDispatch(event)
+            val handled = session?.pen?.onEvent(event) ?: false
+            if (session?.pen?.contact != true) layoutConfig()
+            return handled
         }
     }
 }
