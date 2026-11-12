@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -92,27 +93,48 @@ func TestTilt(t *testing.T) {
 }
 
 type postRec struct {
+	mu     sync.Mutex // momentum posts from its own goroutine
 	got    []string
 	clicks []int
 }
 
+func (r *postRec) add(e string) { r.mu.Lock(); r.got = append(r.got, e); r.mu.Unlock() }
+
+func (r *postRec) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.got...)
+}
+
 func (r *postRec) Proximity(enter bool, tool byte) {
-	r.got = append(r.got, fmt.Sprintf("prox:%v:%d", enter, tool))
+	r.add(fmt.Sprintf("prox:%v:%d", enter, tool))
 }
 
 func (r *postRec) Point(p Point) {
 	kind := [...]string{"hover", "down", "drag", "up"}[p.Kind]
-	r.got = append(r.got, fmt.Sprintf("%s:%.0f,%.0f:p%.2f:b%d:t%d", kind, p.X, p.Y, p.Pressure, p.Buttons, p.Tool))
+	r.add(fmt.Sprintf("%s:%.0f,%.0f:p%.2f:b%d:t%d", kind, p.X, p.Y, p.Pressure, p.Buttons, p.Tool))
 	r.clicks = append(r.clicks, p.Clicks)
 }
 
 func (r *postRec) Mouse(kind MouseKind, x, y float64, clicks int) {
 	name := [...]string{"move", "ldown", "ldrag", "lup", "rdown", "rup"}[kind]
-	r.got = append(r.got, fmt.Sprintf("%s:%.0f,%.0f:c%d", name, x, y, clicks))
+	r.add(fmt.Sprintf("%s:%.0f,%.0f:c%d", name, x, y, clicks))
 }
 
 func (r *postRec) Scroll(dx, dy float64, phase byte) {
-	r.got = append(r.got, fmt.Sprintf("scroll:%.0f,%.0f:ph%d", dx, dy, phase))
+	r.add(fmt.Sprintf("scroll:%.0f,%.0f:ph%d", dx, dy, phase))
+}
+
+func (r *postRec) ScrollMomentum(dx, dy float64, mphase int) {
+	r.add(fmt.Sprintf("momentum:%.1f,%.1f:m%d", dx, dy, mphase))
+}
+
+func (r *postRec) Magnify(delta float64, phase byte) {
+	r.add(fmt.Sprintf("magnify:%.2f:ph%d", delta, phase))
+}
+
+func (r *postRec) DockSwipe(axis int, progress, step, velocity float64, phase byte) {
+	r.add(fmt.Sprintf("swipe:a%d:p%.2f:s%.2f:v%.1f:ph%d", axis, progress, step, velocity, phase))
 }
 
 func ps(x, y, pressure float32, contact bool, tool, buttons byte) protov2.PenSample {
@@ -177,6 +199,7 @@ func touchSink() (*Sink, *postRec, *time.Time) {
 	k := NewSink(rec, Mapper{Display: Rect{X: 100, Y: 0, Width: 1000, Height: 500}, Area: FullArea}, PressureCurve{Gamma: 1})
 	now := time.Unix(100, 0)
 	k.now = func() time.Time { return now }
+	k.glideEvery = 0 // momentum posts all its steps at once
 	return k, rec, &now
 }
 
@@ -209,7 +232,7 @@ func TestFingerDragScrollAndReset(t *testing.T) {
 	k.Touch(protov2.Touch{Action: protov2.TouchScroll, Phase: protov2.ScrollEnded, X: 0.5, Y: 0.5})
 	k.Touch(protov2.Touch{Action: protov2.TouchRightClick, X: 0.5, Y: 0.5})
 	want := []string{"move:200,50:c0", "ldown:200,50:c1", "ldrag:300,50:c1", "lup:300,50:c1",
-		"move:600,250:c0", "scroll:0,10:ph1", "scroll:10,0:ph2", "scroll:0,0:ph3",
+		"move:600,250:c0", "scroll:0,12:ph1", "scroll:12,0:ph2", "scroll:0,0:ph3",
 		"move:600,250:c0", "rdown:600,250:c1", "rup:600,250:c1"}
 	if !reflect.DeepEqual(rec.got, want) {
 		t.Errorf("got %v\nwant %v", rec.got, want)
@@ -238,5 +261,59 @@ func TestFingerYieldsToPen(t *testing.T) {
 	k.Touch(protov2.Touch{Action: protov2.TouchScroll, Phase: protov2.ScrollBegan, X: 0.1, Y: 0.1, DY: 0.1})
 	if len(rec.got) != n {
 		t.Errorf("finger posted while pen down: %v", rec.got[n:])
+	}
+}
+
+func TestFingerScrollGlidesAndTouchStopsIt(t *testing.T) {
+	k, rec, _ := touchSink()
+	k.Touch(protov2.Touch{Action: protov2.TouchScroll, Phase: protov2.ScrollBegan, X: 0.5, Y: 0.5, DY: 0.02})
+	// Release at 2 heights of the area per second: 1000 points/s on this 500-point display.
+	k.Touch(protov2.Touch{Action: protov2.TouchScroll, Phase: protov2.ScrollEnded, X: 0.5, Y: 0.5, DY: 2})
+	got := rec.got
+	if len(got) < 10 || got[2] != "scroll:0,0:ph3" || got[3] != "momentum:0.0,10.4:m1" ||
+		got[len(got)-1] != "momentum:0.0,0.0:m3" {
+		t.Fatalf("glide %v", got)
+	}
+	// Steps shrink and end below half a point.
+	steps := glideSteps(0, 1000)
+	if last := steps[len(steps)-1][1]; last < glideMinStep || last*glideDecay >= glideMinStep {
+		t.Errorf("last step %v", last)
+	}
+	if glideSteps(0, 100) != nil {
+		t.Errorf("a slow release glides")
+	}
+
+	// With a running glide, a new touch ends it before anything else.
+	k.glideEvery = time.Hour
+	k.Touch(protov2.Touch{Action: protov2.TouchScroll, Phase: protov2.ScrollBegan, X: 0.5, Y: 0.5})
+	k.Touch(protov2.Touch{Action: protov2.TouchScroll, Phase: protov2.ScrollEnded, X: 0.5, Y: 0.5, DY: 2})
+	n := len(rec.snapshot())
+	k.Touch(protov2.Touch{Action: protov2.TouchScroll, Phase: protov2.ScrollMayBegin, X: 0.5, Y: 0.5})
+	// The first step may or may not have gone out; the glide has ended and posts nothing more.
+	all := rec.snapshot()
+	got = all[n:]
+	if len(got) == 2 && got[0] == "momentum:0.0,10.4:m1" {
+		got = got[1:]
+	}
+	if !reflect.DeepEqual(got, []string{"momentum:0.0,0.0:m3"}) {
+		t.Errorf("after touch %v", got)
+	}
+}
+
+func TestFingerPinchAndSwipe(t *testing.T) {
+	k, rec, _ := touchSink()
+	k.Touch(protov2.Touch{Action: protov2.TouchMagnify, Phase: protov2.ScrollBegan, X: 0.5, Y: 0.5, DX: 0.1})
+	k.Touch(protov2.Touch{Action: protov2.TouchMagnify, Phase: protov2.ScrollChanged, X: 0.5, Y: 0.5, DX: -0.05})
+	k.Touch(protov2.Touch{Action: protov2.TouchMagnify, Phase: protov2.ScrollEnded, X: 0.5, Y: 0.5})
+	k.Touch(protov2.Touch{Action: protov2.TouchSwipe, Clicks: protov2.SwipeHorizontal, Phase: protov2.ScrollBegan, DX: -0.1})
+	k.Touch(protov2.Touch{Action: protov2.TouchSwipe, Clicks: protov2.SwipeHorizontal, Phase: protov2.ScrollChanged, DX: -0.1})
+	k.Touch(protov2.Touch{Action: protov2.TouchSwipe, Clicks: protov2.SwipeHorizontal, Phase: protov2.ScrollEnded, DX: -3})
+	k.Touch(protov2.Touch{Action: protov2.TouchSwipe, Clicks: protov2.SwipeVertical, Phase: protov2.ScrollBegan, DX: -0.2})
+	k.TouchReset() // connection lost mid-swipe: the swipe ends where it is
+	want := []string{"move:600,250:c0", "magnify:0.10:ph1", "magnify:-0.05:ph2", "magnify:0.00:ph3",
+		"swipe:a1:p-0.15:s-0.15:v0.0:ph1", "swipe:a1:p-0.30:s-0.15:v0.0:ph2", "swipe:a1:p-0.30:s0.00:v-4.5:ph3",
+		"swipe:a2:p0.30:s0.30:v0.0:ph1", "swipe:a2:p0.30:s0.00:v0.0:ph3"}
+	if !reflect.DeepEqual(rec.got, want) {
+		t.Errorf("got %v\nwant %v", rec.got, want)
 	}
 }

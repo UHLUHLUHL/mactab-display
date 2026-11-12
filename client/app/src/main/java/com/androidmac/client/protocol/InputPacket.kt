@@ -58,15 +58,20 @@ object InputPacket {
     const val TOUCH_RIGHT_CLICK = 4
     const val TOUCH_SCROLL = 5
     const val TOUCH_CANCEL = 6
+    const val TOUCH_MAGNIFY = 7 // dx: magnification change since the last step
+    const val TOUCH_SWIPE = 8   // clicks: axis; dx: movement along it (fraction of the area), velocity per second at the end
     const val SCROLL_BEGAN = 1
     const val SCROLL_CHANGED = 2
-    const val SCROLL_ENDED = 3
+    const val SCROLL_ENDED = 3     // scroll: dx, dy are then the release velocity per second
+    const val SCROLL_MAY_BEGIN = 4 // scroll only: a finger touched; stops a glide
+    const val SWIPE_HORIZONTAL = 1
+    const val SWIPE_VERTICAL = 2
 
     fun touch(session: Long, config: Int, action: Int, timeUs: Long, x: Float, y: Float,
-              dx: Float = 0f, dy: Float = 0f, phase: Int = 0): ByteArray {
-        require(action in 1..6 && phase in 0..3)
+              dx: Float = 0f, dy: Float = 0f, phase: Int = 0, clicks: Int = 0): ByteArray {
+        require(action in 1..8 && phase in 0..4 && clicks in 0..2)
         return header(3, 40, session, config).apply {
-            put(action.toByte()).put(0).put(phase.toByte()).put(0).putLong(timeUs)
+            put(action.toByte()).put(clicks.toByte()).put(phase.toByte()).put(0).putLong(timeUs)
             putFloat(x).putFloat(y).putFloat(dx).putFloat(dy)
         }.array()
     }

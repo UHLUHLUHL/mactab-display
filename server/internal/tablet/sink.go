@@ -48,6 +48,12 @@ type Poster interface {
 	Mouse(kind MouseKind, x, y float64, clicks int)
 	// Scroll posts a continuous (trackpad-like) scroll in points; phase is protov2.Scroll*.
 	Scroll(dx, dy float64, phase byte)
+	// ScrollMomentum posts momentum after the fingers lift; mphase 1 began, 2 continued, 3 ended.
+	ScrollMomentum(dx, dy float64, mphase int)
+	// Magnify posts a pinch step (magnification change); phase is protov2.Scroll* 1..3.
+	Magnify(delta float64, phase byte)
+	// DockSwipe posts a dock swipe step; axis is protov2.Swipe*, phase protov2.Scroll* 1..3.
+	DockSwipe(axis int, progress, step, velocity float64, phase byte)
 }
 
 // Double clicks: macOS counts clicks from the posted click state, so the sink has to.
@@ -94,11 +100,18 @@ type Sink struct {
 	fingerY   float64
 	fingerN   int  // click count of the finger press
 	scrolling bool // a finger scroll began and has not ended
+
+	magnifying    bool // a pinch began and has not ended
+	swiping       bool // a dock swipe began and has not ended
+	swipeAxis     int
+	swipeProgress float64
+	glide         *glide        // momentum still being posted
+	glideEvery    time.Duration // momentum step interval; 0 posts all steps at once (tests)
 }
 
 // NewSink returns a sink that maps input onto mapper.Display.
 func NewSink(post Poster, mapper Mapper, curve PressureCurve) *Sink {
-	return &Sink{post: post, mapper: mapper, curve: curve, now: time.Now}
+	return &Sink{post: post, mapper: mapper, curve: curve, now: time.Now, glideEvery: glideStep}
 }
 
 // SetMapper changes the target display or area, e.g. after configure.

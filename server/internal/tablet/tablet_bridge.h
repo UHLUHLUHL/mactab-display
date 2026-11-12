@@ -22,5 +22,12 @@ void MTPostPoint(int kind, double x, double y, double pressure,
 void MTPostMouse(int kind, double x, double y, int clicks);
 // Continuous scroll in points; phase 1 began, 2 changed, 3 ended.
 void MTPostScroll(double dx, double dy, int phase);
+// Momentum scroll in points after the fingers lift; mphase 1 began, 2 continued, 3 ended.
+void MTPostScrollMomentum(double dx, double dy, int mphase);
+// Pinch: magnification change since the last step; phase 1 began, 2 changed, 3 ended.
+void MTPostMagnify(double delta, int phase);
+// Dock swipe (spaces, Mission Control): axis 1 horizontal, 2 vertical; progress is the
+// running total, step this event's change; velocity is the exit speed on phase 3.
+void MTPostDockSwipe(int axis, double progress, double step, double velocity, int phase);
 
 #endif

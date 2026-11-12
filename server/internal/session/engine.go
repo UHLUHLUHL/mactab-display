@@ -293,7 +293,8 @@ func (e *Engine) touch(m protov2.Message) {
 	}
 	t := m.Touch
 	release := t.Action == protov2.TouchLeftUp || t.Action == protov2.TouchCancel ||
-		(t.Action == protov2.TouchScroll && t.Phase == protov2.ScrollEnded)
+		((t.Action == protov2.TouchScroll || t.Action == protov2.TouchMagnify || t.Action == protov2.TouchSwipe) &&
+			t.Phase == protov2.ScrollEnded)
 	if m.Header.ConfigID != e.proc.ConfigID() || e.proc.ConfigID() == 0 {
 		if release {
 			ts.TouchReset()

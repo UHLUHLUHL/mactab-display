@@ -4,7 +4,7 @@ package tablet
 
 /*
 #cgo CFLAGS: -x objective-c
-#cgo LDFLAGS: -framework CoreGraphics -framework ApplicationServices
+#cgo LDFLAGS: -framework CoreGraphics -framework ApplicationServices -framework IOKit
 #include "tablet_bridge.h"
 */
 import "C"
@@ -28,6 +28,16 @@ func (CGPoster) Mouse(kind MouseKind, x, y float64, clicks int) {
 
 func (CGPoster) Scroll(dx, dy float64, phase byte) {
 	C.MTPostScroll(C.double(dx), C.double(dy), C.int(phase))
+}
+
+func (CGPoster) ScrollMomentum(dx, dy float64, mphase int) {
+	C.MTPostScrollMomentum(C.double(dx), C.double(dy), C.int(mphase))
+}
+
+func (CGPoster) Magnify(delta float64, phase byte) { C.MTPostMagnify(C.double(delta), C.int(phase)) }
+
+func (CGPoster) DockSwipe(axis int, progress, step, velocity float64, phase byte) {
+	C.MTPostDockSwipe(C.int(axis), C.double(progress), C.double(step), C.double(velocity), C.int(phase))
 }
 
 // AccessibilityTrusted reports whether this process may post events.

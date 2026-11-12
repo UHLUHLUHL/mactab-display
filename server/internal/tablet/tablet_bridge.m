@@ -1,6 +1,10 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <dlfcn.h>
+#include <dispatch/dispatch.h>
+#include <mach/mach_time.h>
 #include <math.h>
+#include <string.h>
 #include "tablet_bridge.h"
 
 // The design doc forbids posing as a real vendor's device (the upstream
@@ -119,4 +123,112 @@ void MTPostScroll(double dx, double dy, int phase) {
     CGEventSetIntegerValueField(e, kCGScrollWheelEventScrollPhase, ph);
     CGEventPost(kCGHIDEventTap, e);
     CFRelease(e);
+}
+
+void MTPostScrollMomentum(double dx, double dy, int mphase) {
+    // What a trackpad sends after the fingers lift: no scroll phase, a momentum phase
+    // (kCGMomentumScrollPhaseBegin 1, Continue 2, End 3).
+    CGEventRef e = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitPixel, 2,
+                                                  (int32_t)lround(dy), (int32_t)lround(dx), 0);
+    if (!e) return;
+    CGEventSetIntegerValueField(e, kCGScrollWheelEventIsContinuous, 1);
+    CGEventSetDoubleValueField(e, kCGScrollWheelEventPointDeltaAxis1, dy);
+    CGEventSetDoubleValueField(e, kCGScrollWheelEventPointDeltaAxis2, dx);
+    CGEventSetDoubleValueField(e, kCGScrollWheelEventFixedPtDeltaAxis1, dy);
+    CGEventSetDoubleValueField(e, kCGScrollWheelEventFixedPtDeltaAxis2, dx);
+    CGEventSetIntegerValueField(e, kCGScrollWheelEventMomentumPhase, mphase);
+    CGEventPost(kCGHIDEventTap, e);
+    CFRelease(e);
+}
+
+// Gesture events have no public API. The fields below are what this Mac's trackpad
+// produced (macOS 27, recorded with a listen-only event tap): event type 29
+// (NSEventTypeGesture) or 30 (dock control), the IOHID event type in field 110, the
+// phase in 132 (1 began, 2 changed, 4 ended). Some values are repeated as the bits of a
+// float32, which is how the trackpad's events carry them.
+enum { kMTGestureType = 29, kMTDockControlType = 30, kMTHIDZoom = 8, kMTHIDDockSwipe = 23 };
+enum { kMTFieldType = 55, kMTFieldHIDType = 110, kMTFieldPhase = 132 };
+
+static int64_t MTGesturePhase(int phase) { return phase == 1 ? 1 : phase == 3 ? 4 : 2; }
+static int64_t MTFloatBits(float f) { int32_t i; memcpy(&i, &f, 4); return (int64_t)(uint32_t)i; }
+
+void MTPostMagnify(double delta, int phase) {
+    CGEventRef e = CGEventCreate(NULL);
+    if (!e) return;
+    CGEventSetType(e, kMTGestureType);
+    CGEventSetIntegerValueField(e, kMTFieldType, kMTGestureType);
+    CGEventSetIntegerValueField(e, kMTFieldHIDType, kMTHIDZoom);
+    CGEventSetIntegerValueField(e, kMTFieldPhase, MTGesturePhase(phase));
+    // 113..118 all carry the change; 115, 117 and 164 as float bits.
+    for (int f = 113; f <= 118; f++) {
+        if (f == 115 || f == 117) CGEventSetIntegerValueField(e, f, MTFloatBits((float)delta));
+        else CGEventSetDoubleValueField(e, f, delta);
+    }
+    CGEventSetIntegerValueField(e, 164, MTFloatBits((float)delta));
+    CGEventPost(kCGHIDEventTap, e);
+    CFRelease(e);
+}
+
+// A dock swipe (spaces left and right, Mission Control and App Exposé up and down) is
+// read from the IOHIDEvent a type 30 event carries, not from its CGEvent fields: an event
+// with only the fields does nothing on macOS 27. The layout below matches what this Mac's
+// trackpad produced. The Dock also ignores the event without a real timestamp. Positive
+// progress is fingers moving left or up.
+typedef struct __IOHIDEvent *MTHIDEventRef;
+extern MTHIDEventRef IOHIDEventCreate(CFAllocatorRef, uint32_t type, uint64_t timestamp, uint32_t options);
+extern void IOHIDEventSetIntegerValue(MTHIDEventRef, uint32_t field, CFIndex value);
+extern void IOHIDEventSetDoubleValue(MTHIDEventRef, uint32_t field, double value);
+extern void IOHIDEventSetPhase(MTHIDEventRef, uint16_t phase);
+extern void IOHIDEventAppendEvent(MTHIDEventRef, MTHIDEventRef child, uint32_t options);
+
+enum { kMTHIDVelocity = 9, kMTGestureFlavorDockPrimary = 3 };
+#define MTHIDField(type, i) ((uint32_t)((type) << 16 | (i)))
+enum { kMTSwipeMask = 0, kMTSwipeMotion = 1, kMTSwipeProgress = 2, kMTSwipeX = 3, kMTSwipeY = 4,
+       kMTSwipeFlavor = 5 };
+
+// SLEventSetIOHIDEvent is SkyLight's (CGEventCopyIOHIDEvent's counterpart is not exported
+// by CoreGraphics), looked up once so a missing symbol only disables swipes.
+static void (*MTSetHIDEvent)(CGEventRef, MTHIDEventRef);
+static void MTLoadSetHIDEvent(void) {
+    if (dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_NOLOAD) ||
+        dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY))
+        MTSetHIDEvent = (void (*)(CGEventRef, MTHIDEventRef))dlsym(RTLD_DEFAULT, "SLEventSetIOHIDEvent");
+}
+
+void MTPostDockSwipe(int axis, double progress, double step, double velocity, int phase) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ MTLoadSetHIDEvent(); });
+    if (!MTSetHIDEvent) return;
+    uint64_t now = mach_absolute_time();
+    MTHIDEventRef h = IOHIDEventCreate(kCFAllocatorDefault, kMTHIDDockSwipe, now, 0);
+    if (!h) return;
+    if (phase == 1) {
+        // The direction bits the trackpad sets as the swipe begins.
+        CFIndex mask = axis == 1 ? (progress >= 0 ? 8 : 4) : (progress >= 0 ? 1 : 2);
+        IOHIDEventSetIntegerValue(h, MTHIDField(kMTHIDDockSwipe, kMTSwipeMask), mask);
+    }
+    IOHIDEventSetIntegerValue(h, MTHIDField(kMTHIDDockSwipe, kMTSwipeMotion), axis); // 1 horizontal, 2 vertical
+    IOHIDEventSetIntegerValue(h, MTHIDField(kMTHIDDockSwipe, kMTSwipeFlavor), kMTGestureFlavorDockPrimary);
+    IOHIDEventSetDoubleValue(h, MTHIDField(kMTHIDDockSwipe, kMTSwipeProgress), progress);
+    IOHIDEventSetDoubleValue(h, MTHIDField(kMTHIDDockSwipe, axis == 1 ? kMTSwipeX : kMTSwipeY), step);
+    IOHIDEventSetPhase(h, (uint16_t)MTGesturePhase(phase));
+    if (phase == 3) {
+        // The exit speed decides whether the swipe completes or springs back.
+        MTHIDEventRef v = IOHIDEventCreate(kCFAllocatorDefault, kMTHIDVelocity, now, 0);
+        if (v) {
+            IOHIDEventSetDoubleValue(v, MTHIDField(kMTHIDVelocity, 0), velocity);
+            IOHIDEventSetDoubleValue(v, MTHIDField(kMTHIDVelocity, 1), velocity);
+            IOHIDEventAppendEvent(h, v, 0);
+            CFRelease(v);
+        }
+    }
+    CGEventRef e = CGEventCreate(NULL);
+    if (e) {
+        CGEventSetType(e, kMTDockControlType);
+        CGEventSetTimestamp(e, now);
+        MTSetHIDEvent(e, h);
+        CGEventPost(kCGHIDEventTap, e);
+        CFRelease(e);
+    }
+    CFRelease(h);
 }
