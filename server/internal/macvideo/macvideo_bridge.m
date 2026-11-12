@@ -15,6 +15,10 @@
 #ifndef MV_LOW_LATENCY_RC
 #define MV_LOW_LATENCY_RC 0
 #endif
+// Longest stretch between two encodes the rate control is shown (see encode:).
+#ifndef MV_MAX_GAP_US
+#define MV_MAX_GAP_US 50000
+#endif
 #ifndef MV_MAX_INFLIGHT
 #define MV_MAX_INFLIGHT 2
 #endif
@@ -185,6 +189,7 @@ static int64_t continuousMicros(uint64_t continuousTicks) {
     BOOL _retryScheduled;
     BOOL _stopped;
     int64_t _lastPTS;
+    int64_t _lastReal; // wall time of the last encode, µs
 @public
     _Atomic uint64_t _nCallbacks, _nComplete, _nEncodes, _nEncoded, _nErrors;
     _Atomic int64_t _lastStatus;
@@ -386,9 +391,16 @@ static NSArray *dataRateLimits(int bitrate) {
         opts = @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES};
         _forceKey = NO;
     }
-    // PTS must increase even when the last screen is re-encoded.
-    int64_t pts = continuousMicros(mach_continuous_time());
-    if (pts <= _lastPTS) pts = _lastPTS + 1;
+    // PTS must increase even when the last screen is re-encoded. The rate control budgets
+    // by PTS, so a still screen (a frame every ~0.7 s) let it bank bits it then spent when
+    // motion started: ~2 s of 130–170 KB P-frames, ~150 Mbps against 24.5 (M5, hotspot).
+    // A gap counts for at most MV_MAX_GAP_US, so 30/60 fps video keeps its real timing.
+    int64_t now = continuousMicros(mach_continuous_time());
+    int64_t gap = _lastReal ? now - _lastReal : 0;
+    _lastReal = now;
+    if (gap > MV_MAX_GAP_US) gap = MV_MAX_GAP_US;
+    if (gap < 1) gap = 1;
+    int64_t pts = _lastPTS + gap;
     _lastPTS = pts;
     _inflight++;
     _nEncodes++;
