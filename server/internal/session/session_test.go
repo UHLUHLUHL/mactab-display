@@ -259,14 +259,24 @@ func TestUnknownTypeAnswered(t *testing.T) {
 	}
 }
 
-func TestHeartbeatTimeoutReleases(t *testing.T) {
-	r := newRig(t, func(s *Server) { s.HeartbeatTimeout = 200 * time.Millisecond })
+func TestHeartbeatStallReleasesThenTimesOut(t *testing.T) {
+	r := newRig(t, func(s *Server) {
+		s.HeartbeatTimeout = 200 * time.Millisecond
+		s.DeadTimeout = 600 * time.Millisecond
+	})
 	tb := r.connect()
+	sid := r.engine.SessionID()
 	tb.state(1, protov2.PenDown, 1, true)
 	r.sink.waitFor(t, "in:1", "down:1")
-	// Say nothing on the control connection: the Mac must give up.
+	// Say nothing on the control connection: a short silence only lets go of the pen.
 	r.sink.waitFor(t, "in:1", "down:1", "cancel:1", "out:1")
-	tb.expectType("bye")
+	if r.engine.SessionID() != sid {
+		t.Fatal("a short silence ended the session")
+	}
+	// A long one ends it, and the tablet is told why so it can reconnect.
+	if m := tb.expectType("bye"); m["reason"] != "timeout" {
+		t.Fatalf("%v", m)
+	}
 	if r.engine.SessionID() != 0 {
 		t.Fatal("session still current")
 	}

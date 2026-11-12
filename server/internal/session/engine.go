@@ -174,6 +174,17 @@ func (e *Engine) End(sid uint32) {
 	})
 }
 
+// ReleaseInput lets go of every pressed pen and finger input of session sid
+// while the session goes on: the tablet has gone quiet and its up may never come.
+func (e *Engine) ReleaseInput(sid uint32) {
+	e.call(func() {
+		if e.proc != nil && e.sid.Load() == sid {
+			e.touchReset()
+			e.proc.ReleaseAll()
+		}
+	})
+}
+
 // Activate implements 6.1 step 3: once every PenState up to lastStateSeq
 // has been processed, cfg becomes active. If that takes longer than
 // ActivateTimeout, all input is released first and reset is true.

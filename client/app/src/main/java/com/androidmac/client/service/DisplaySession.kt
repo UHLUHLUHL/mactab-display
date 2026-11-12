@@ -36,7 +36,8 @@ class DisplaySession(private val context: Context, private val listener: Listene
         /** Once a second while video runs. */
         fun info(info: com.androidmac.client.ui.LinkInfo)
         /** The Mac ended the session to start a new one (its mode changed). */
-        fun reconnect()
+        /** The link dropped or the Mac's settings changed: start a new session. [why] is shown meanwhile. */
+        fun reconnect(why: String)
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val control = ControlClient()
@@ -185,8 +186,11 @@ class DisplaySession(private val context: Context, private val listener: Listene
                 if (c.hasVideo) requestKeyframe("initial_idr")
             }
             "heartbeat" -> lastHeartbeatUs = UptimeClock.nowUs()
-            "bye" -> if (m.optString("reason") == "reconnect") { close(); listener.reconnect() }
-                else fail(IllegalStateException("맥에서 연결을 종료했습니다"))
+            "bye" -> when (val reason = m.optString("reason")) {
+                "reconnect" -> { close(); listener.reconnect("맥 설정이 바뀌어 다시 연결하는 중…") }
+                "timeout" -> { close(); listener.reconnect("맥에 태블릿 신호가 닿지 않아 다시 연결하는 중…") }
+                else -> fail(IllegalStateException(byeMessage(reason)))
+            }
             "error" -> fail(IllegalStateException("${m.optString("code")}: ${m.optString("message")}"))
             else -> sendControl(JSONObject().put("type", "error").put("code", "unknown_type").put("message", m.optString("type")))
         }
@@ -271,7 +275,11 @@ class DisplaySession(private val context: Context, private val listener: Listene
         while (!closed) {
             delay(1000)
             val now = UptimeClock.nowUs()
-            if (now - lastHeartbeatUs > 3_000_000) { fail(IllegalStateException("맥의 응답이 3초 동안 없습니다")); break }
+            // Wi-Fi can stall for a few seconds; the Mac waits as long before giving up (protocol 6.3).
+            if (now - lastHeartbeatUs > 10_000_000) {
+                Log.w("MacTab", "no heartbeat from the Mac for 10 s, reconnecting")
+                close(); listener.reconnect("맥의 응답이 없어 다시 연결하는 중…"); break
+            }
             sendControl(JSONObject().put("type", "heartbeat").put("t", now))
             val d = decoder; val seconds = (now - previousUs) / 1_000_000.0
             val decoded = d?.decodedFrames ?: 0; val rendered = d?.renderedFrames ?: 0
@@ -354,6 +362,12 @@ class DisplaySession(private val context: Context, private val listener: Listene
         val v = battery?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: return null
         if (v == Int.MIN_VALUE || v == 0) return null
         return if (kotlin.math.abs(v) > 20_000) v / 1000 else v
+    }
+    private fun byeMessage(reason: String) = when (reason) {
+        "disconnected on the Mac" -> "맥에서 연결 끊기를 눌렀습니다"
+        "shutdown" -> "맥의 MacTab이 종료됐습니다"
+        "replaced" -> "다른 연결이 이 연결을 대신했습니다"
+        else -> "맥과의 연결이 끊겼습니다"
     }
     private fun fail(t: Throwable) {
         if (t is CancellationException || closed) return

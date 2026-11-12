@@ -236,7 +236,7 @@ v1과 달리 기울기는 원본 값을 보내고 맥 축으로의 변환은 맥
 - 중복·순서는 `stateSeq`로만 판단한다. `stateSeq`가 이미 처리한 값 이하면 버린다. 위치 샘플의 `sampleSeq`로는 버리지 않는다.
 - up·cancel은 해당 `strokeId`가 아직 끝나지 않았으면 항상 적용한다. 이미 끝났으면 무시한다.
 - 같은 `strokeId`의 down보다 up·cancel이 먼저 처리되는 경우는 없다. 입력 TCP는 순서를 보장하고, 1단계는 모든 입력을 TCP로 보내기 때문이다. UDP 이동을 켠 뒤에도 상태 이벤트는 TCP로만 보낸다.
-- 하트비트가 3초 동안 없거나 `InputReset`을 받으면 눌린 입력을 모두 해제한다.
+- 하트비트가 3초 동안 없거나 `InputReset`을 받으면 눌린 입력을 모두 해제한다. 3초 침묵은 세션을 끝내지 않는다. Wi-Fi 상향 전송이 몇 초 막혀도 연결은 유지된다.
 - proximity는 `PenState`의 proximity in/out으로만 바꾼다. v1처럼 down·up에 묶지 않는다.
 
 ### 4.6 손가락 입력
@@ -387,8 +387,8 @@ TCP 9000, UTF-8 JSON 한 줄(`\n`으로 끝남)이 메시지 하나다. 모든 �
 | `keyframeRequest` | 탭 → 맥 | `configId`, `lastGoodFrameId`, `reason`. 맥은 여러 요청을 합치고 최소 200ms 간격으로 응답(초기값) |
 | `stats` | 탭 → 맥 | 1초마다. 수신·디코딩·표시 fps, 손실 패킷 수(`packetSeq` 기준), 마감 초과 프레임 수, 디코더 대기열, 실제 패널 주사율, 열 상태, Wi-Fi 저지연 잠금 적용 여부. 직전 1초에 조립된 프레임의 `arrivalP50Us`·`arrivalP95Us`·`arrivalMaxUs`(맥 캡처→탭 조립 완료, 시계 오프셋 적용, 오프셋이 없으면 생략)와 `decodeP50Us`·`decodeP95Us`(디코더 입력→출력). 맥의 적응 제어가 이 값을 쓴다 |
 | `orientation` | 탭 → 맥 | `{"type":"orientation","portrait":bool}`. 탭 화면 방향이 바뀌면 보낸다. 맥은 가상 모니터의 가로·세로를 바꾸고 새 `configure`(가로·세로가 바뀐 전송 크기)로 이어 간다. 펜 획 중에는 획이 끝난 뒤 적용된다 |
-| `heartbeat` | 양방향 | 1초마다 `{"type":"heartbeat","t":<보낸 쪽 단조 µs>}`. 3초 동안 받지 못하면 상대가 끊긴 것으로 본다 |
-| `bye` | 양방향 | `reason`. 명시적 종료. 맥은 가상 모니터를 제거. 맥이 보낸 `reason: "reconnect"`는 설정(모드) 변경 때문의 종료로, 탭은 오류로 표시하지 않고 즉시 다시 연결 |
+| `heartbeat` | 양방향 | 1초마다 `{"type":"heartbeat","t":<보낸 쪽 단조 µs>}`. 맥은 3초 동안 아무 줄도 받지 못하면 눌린 입력만 해제하고, 10초가 되면 `bye`(`reason: "timeout"`)를 보내고 끊는다. 탭은 10초 동안 받지 못하면 끊고 다시 연결한다 |
+| `bye` | 양방향 | `reason`. 명시적 종료. 맥은 가상 모니터를 제거. 맥이 보낸 `reason: "reconnect"`(설정·모드 변경)와 `"timeout"`(탭 신호 끊김)이면 탭은 오류로 표시하지 않고 즉시 다시 연결. 그 밖의 사유: `"disconnected on the Mac"`(맥에서 연결 끊기), `"shutdown"`(맥 앱 종료), `"replaced"`(새 연결이 대신함), `"closed"`(그 밖의 종료) |
 | `error` | 양방향 | `code`, `message`. `proto_mismatch`, `unsupported_config`, `unknown_type` 등 |
 
 ### 6.5 페어링과 TLS

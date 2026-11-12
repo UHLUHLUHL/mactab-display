@@ -14,6 +14,7 @@ import androidx.core.view.doOnLayout
 import com.androidmac.client.protocol.DisplayConfig
 import com.androidmac.client.protocol.Rect
 import com.androidmac.client.service.DisplaySession
+import com.androidmac.client.ui.*
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
@@ -43,10 +44,13 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
         root.addView(surface, FrameLayout.LayoutParams(-1, -1))
         pad = PadView(); root.addView(pad, FrameLayout.LayoutParams(-1, -1))
         // Shown only until the screen is up and on failure; while video runs it would cover the Mac's menu bar.
-        statusText = TextView(this).apply { setTextColor(Color.LTGRAY); textSize = 15f; setPadding(20, 12, 20, 12); text = "연결 준비 중"; gravity = Gravity.CENTER }
+        statusText = label("연결 준비 중", 15f).apply {
+            gravity = Gravity.CENTER; setPadding(dp(22f), dp(12f), dp(22f), dp(12f))
+            background = rounded(Palette.SURFACE, dp(22f).toFloat(), Palette.LINE, maxOf(1, dp(1f)))
+        }
         root.addView(statusText, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         floating = com.androidmac.client.ui.FloatingPanel(this, settings) { session?.close(); finish() }.apply {
-            setTitle("MacTab · ${intent.getStringExtra("name")?.ifEmpty { null } ?: intent.getStringExtra("host") ?: ""}")
+            setTitle(intent.getStringExtra("name")?.ifEmpty { null } ?: intent.getStringExtra("host") ?: "MacTab")
         }
         root.addView(floating, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
@@ -145,28 +149,32 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
         floating.setMessage(text)
         if (text == "화면 연결됨") statusText.visibility = View.GONE
     }
-    override fun reconnect() {
+    override fun reconnect(why: String) {
         if (isFinishing) return
-        statusText.text = "맥 설정이 바뀌어 다시 연결하는 중…"; statusText.visibility = View.VISIBLE
+        statusText.text = why; statusText.visibility = View.VISIBLE
         // The old session's sockets close first; the Mac waits for it before serving the new one.
         root.postDelayed({ if (!isFinishing && !failure) { session = null; started = false; startSession() } }, 300)
     }
     override fun failed(message: String) {
         failure = true; statusText.text = "연결 종료 · $message"; statusText.visibility = View.VISIBLE
-        floating.setMessage("연결 종료 · $message")
+        floating.setMessage("연결 종료 · $message", failed = true)
         pairDialog?.dismiss()
     }
     private var pairDialog: androidx.appcompat.app.AlertDialog? = null
     override suspend fun confirmPairing(code: String): Boolean = suspendCancellableCoroutine { c ->
         val shown = "${code.substring(0, 3)} ${code.substring(3)}"
-        pairDialog = androidx.appcompat.app.AlertDialog.Builder(this)
-            .setTitle("맥과 페어링")
-            .setMessage("맥에 표시된 코드가 아래와 같은지 확인해 주세요.\n\n$shown\n\n같으면 양쪽에서 모두 승인합니다. 한 번 페어링하면 다음부터는 묻지 않습니다.")
-            .setPositiveButton("코드가 같음") { _, _ -> if (c.isActive) c.resume(true) }
-            .setNegativeButton("취소") { _, _ -> if (c.isActive) c.resume(false) }
-            .setOnDismissListener { if (c.isActive) c.resume(false) }
-            .setCancelable(false)
-            .show()
+        pairDialog = cardDialog("맥과 페어링", listOf(
+            label("맥에 표시된 코드와 같은지 확인해 주세요.", 15f, Palette.MUTED),
+            label(shown, 44f, bold = true).apply {
+                gravity = Gravity.CENTER; letterSpacing = 0.12f; typeface = android.graphics.Typeface.MONOSPACE
+                setPadding(0, dp(18f), 0, dp(18f)); background = rounded(Palette.BG, dp(16f).toFloat())
+            },
+            label("같으면 양쪽에서 모두 승인합니다. 한 번 페어링하면 다음부터는 묻지 않습니다.", 13f, Palette.MUTED)
+                .apply { setLineSpacing(dp(2f).toFloat(), 1f) },
+        ), listOf(
+            DialogAction("취소") { if (c.isActive) c.resume(false) },
+            DialogAction("코드가 같음", main = true) { if (c.isActive) c.resume(true) },
+        ), onDismiss = { if (c.isActive) c.resume(false) }, cancelable = false)
         c.invokeOnCancellation { pairDialog?.dismiss() }
     }
     override fun onStop() { session?.close(); if (!isFinishing) finish(); super.onStop() }

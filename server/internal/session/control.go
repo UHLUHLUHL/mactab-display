@@ -187,7 +187,8 @@ type Server struct {
 
 	HandshakeTimeout  time.Duration // hello and first ready, default 10 s
 	HeartbeatInterval time.Duration // default 1 s
-	HeartbeatTimeout  time.Duration // default 3 s
+	HeartbeatTimeout  time.Duration // default 3 s: silence that releases pressed input
+	DeadTimeout       time.Duration // default 10 s: silence that ends the session
 
 	mu      sync.Mutex
 	cur     *conn
@@ -271,6 +272,13 @@ func (s *Server) Reconfigure(cfg Config) error {
 	case <-c.ctx.Done():
 		return ErrNoConnection
 	}
+}
+
+func (s *Server) deadTimeout() time.Duration {
+	if s.DeadTimeout == 0 {
+		return 10 * time.Second
+	}
+	return s.DeadTimeout
 }
 
 func (s *Server) timeouts() (hs, hbi, hbt time.Duration) {
@@ -567,8 +575,15 @@ func (c *conn) run(sc *bufio.Scanner, first Config) {
 
 	heartbeat := time.NewTicker(hbi)
 	defer heartbeat.Stop()
+	// Wi-Fi can drop the tablet's uplink for a few seconds while the Mac's messages
+	// still arrive (seen on a phone hotspot). A short silence only releases pressed
+	// input, as a lost up would leave it held; the session ends after a long one.
+	dead := s.deadTimeout()
 	alive := time.NewTimer(hs) // first ready must come within the handshake timeout
 	defer alive.Stop()
+	stall := time.NewTimer(hbt)
+	defer stall.Stop()
+	stalled := false
 
 	startConfigure := func(cfg Config) {
 		waitingIdle = true
@@ -585,7 +600,12 @@ func (c *conn) run(sc *bufio.Scanner, first Config) {
 			if !ok {
 				return
 			}
-			alive.Reset(hbt)
+			alive.Reset(dead)
+			stall.Reset(hbt)
+			if stalled {
+				stalled = false
+				log.Printf("control: session %d: tablet heard again", c.sid)
+			}
 			var m incoming
 			if err := json.Unmarshal(b, &m); err != nil {
 				c.sendError("bad_json", err.Error())
@@ -672,8 +692,15 @@ func (c *conn) run(sc *bufio.Scanner, first Config) {
 			if err := c.send(map[string]any{"type": "heartbeat", "t": t}); err != nil {
 				return
 			}
+		case <-stall.C:
+			if !stalled {
+				stalled = true
+				log.Printf("control: session %d: nothing from the tablet for %v, releasing input", c.sid, hbt)
+				s.Engine.ReleaseInput(c.sid)
+			}
 		case <-alive.C:
 			log.Printf("control: session %d timed out", c.sid)
+			c.closeWith("timeout")
 			return
 		case <-c.ctx.Done():
 			return
