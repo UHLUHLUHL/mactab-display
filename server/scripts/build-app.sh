@@ -12,7 +12,7 @@ go build -trimpath -o "$OUT/Contents/MacOS/MacTab" ./cmd/mactab
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 mkdir "$TMP/AppIcon.iconset"
 clang -fobjc-arc -O2 -o "$TMP/icon" scripts/icon.m -framework AppKit
-"$TMP/icon" "$TMP/AppIcon.iconset"
+"$TMP/icon" "$TMP/AppIcon.iconset" scripts/icon.png
 iconutil -c icns -o "$OUT/Contents/Resources/AppIcon.icns" "$TMP/AppIcon.iconset"
 cat > "$OUT/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

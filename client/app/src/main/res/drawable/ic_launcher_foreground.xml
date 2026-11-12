@@ -1,9 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Tablet outline and one pen stroke; the Mac icon's 1024 geometry scaled by 0.09 about the centre. -->
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="3.2"
-        android:pathData="M35.8,36.9h36.4a4.3,4.3 0,0 1,4.3 4.3v25.6a4.3,4.3 0,0 1,-4.3 4.3h-36.4a4.3,4.3 0,0 1,-4.3 -4.3v-25.6a4.3,4.3 0,0 1,4.3 -4.3z" />
-    <path android:strokeColor="#FF5EE6D0" android:strokeWidth="3.6" android:strokeLineCap="round"
-        android:pathData="M38.5,61.9C45.7,45.7 54.7,70.9 70,47.5" />
-</vector>
+<!-- The icon art (server/scripts/icon.png at 512 px) at 80 of the 108 dp layer, so the apple and
+     the robot stay inside the 66 dp safe circle that every launcher mask keeps. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/ic_launcher_art" android:inset="13%" />

@@ -1,12 +1,3 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Indigo tile, same gradient as the Mac icon (server/scripts/icon.m). -->
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/aapt"
-    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <path android:pathData="M0,0h108v108h-108z">
-        <aapt:attr name="android:fillColor">
-            <gradient android:type="linear" android:startX="54" android:startY="0" android:endX="54" android:endY="108"
-                android:startColor="#FF1B2A4A" android:endColor="#FF3A2F7A" />
-        </aapt:attr>
-    </path>
-</vector>
+<!-- Black, like the tile of the icon art in ic_launcher_art.png. -->
+<color xmlns:android="http://schemas.android.com/apk/res/android" android:color="#FF000000" />
