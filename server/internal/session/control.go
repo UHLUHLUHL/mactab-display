@@ -22,11 +22,13 @@ import (
 // Hello is the tablet's first control message (6.2). Unknown fields are
 // ignored. Refresh rates are floats: Android reports values like 120.00001.
 type Hello struct {
-	Type   string `json:"type"`
-	Proto  int    `json:"proto"`
-	Device string `json:"device"`
-	App    string `json:"app"`
-	Panel  struct {
+	Type             string `json:"type"`
+	Proto            int    `json:"proto"`
+	Device           string `json:"device"`
+	App              string `json:"app"`
+	Mode             string `json:"mode,omitempty"`
+	InputShareAction string `json:"inputShareAction,omitempty"`
+	Panel            struct {
 		Width          int       `json:"width"`
 		Height         int       `json:"height"`
 		RefreshRates   []float64 `json:"refreshRates"`
@@ -105,6 +107,7 @@ type sessionMsg struct {
 
 type incoming struct {
 	Type         string `json:"type"`
+	Command      string `json:"command"`
 	ConfigID     uint16 `json:"configId"`
 	LastStateSeq uint32 `json:"lastStateSeq"`
 	LastGoodID   uint32 `json:"lastGoodFrameId"`
@@ -158,6 +161,15 @@ type Display interface {
 	Close()
 }
 
+// InputShareReply describes the state of the standalone Mac Input Share
+// helper returned to a tablet connecting with Mode == "inputshare".
+type InputShareReply struct {
+	State       string `json:"state"`
+	Status      string `json:"status,omitempty"`
+	DeviceLabel string `json:"deviceLabel,omitempty"`
+	Message     string `json:"message,omitempty"`
+}
+
 // Server is the v2 control server. One tablet session is active at a
 // time; an approved new connection replaces the old one.
 type Server struct {
@@ -180,6 +192,9 @@ type Server struct {
 	Open func(h Hello, remote net.Addr) (Display, error)
 	// OnSession, if set, is told when a session starts and ends.
 	OnSession func(device string, started bool)
+	// OnInputShare, if set, handles control connections whose hello requests
+	// Mode == "inputshare" instead of a video or pen tablet session.
+	OnInputShare func(ctx context.Context, h Hello, remote net.Addr, command string) InputShareReply
 	// NowMicros is the monotonic clock for heartbeat `t`.
 	NowMicros func() int64
 
@@ -194,6 +209,17 @@ type Server struct {
 	cur     *conn
 	nextSID uint32
 	closed  bool
+
+	uplink uplinkWatch
+}
+
+// NotePing is told of each clock ping of session sid (ServeInputUDP's onPing). It
+// only feeds the uplink gap log: the 3 s input release and the 10 s end still
+// follow the control connection, which carries the input path's fate (see run).
+func (s *Server) NotePing(sid uint32) {
+	if line := s.uplink.note(pathUDP, sid, time.Now()); line != "" {
+		log.Printf("control: session %d: %s", sid, line)
+	}
 }
 
 // ErrTabletMode, returned by Open, serves the connection as a pen tablet.
@@ -380,6 +406,18 @@ func (s *Server) handle(nc net.Conn) {
 		}
 	case s.Approve != nil && !s.Approve(h, nc.RemoteAddr(), ""):
 		c.sendError("not_approved", "connection was not approved on the Mac")
+		return
+	}
+	if h.Mode == "inputshare" {
+		if s.OnInputShare == nil {
+			c.sendError("unsupported_config", "input share is not available")
+			return
+		}
+		if !s.install(c) {
+			return
+		}
+		defer s.remove(c)
+		c.runInputShare(sc, h)
 		return
 	}
 	c.token = make([]byte, 16)
@@ -600,8 +638,14 @@ func (c *conn) run(sc *bufio.Scanner, first Config) {
 			if !ok {
 				return
 			}
+			// Only control lines reset these: a UDP ping proves the radio works, not that
+			// queued input (TCP, like this connection) gets through, and releasing
+			// held input is what the 3 s timer is for.
 			alive.Reset(dead)
 			stall.Reset(hbt)
+			if line := s.uplink.note(pathTCP, c.sid, time.Now()); line != "" {
+				log.Printf("control: session %d: %s", c.sid, line)
+			}
 			if stalled {
 				stalled = false
 				log.Printf("control: session %d: tablet heard again", c.sid)
@@ -645,6 +689,12 @@ func (c *conn) run(sc *bufio.Scanner, first Config) {
 				// The tablet sends stats every second; keep every fifth in the log.
 				if statsSeen++; statsSeen%5 == 0 {
 					log.Printf("control: tablet stats %s", b)
+				}
+				var clock struct {
+					OffsetUs *int64 `json:"clockOffsetUs"` // absent until the tablet's clock is synced
+				}
+				if json.Unmarshal(b, &clock) == nil && clock.OffsetUs != nil {
+					s.Engine.SetClockOffset(c.sid, *clock.OffsetUs)
 				}
 				if r, ok := c.display.(StatsReceiver); ok {
 					var st TabletStats
@@ -700,6 +750,141 @@ func (c *conn) run(sc *bufio.Scanner, first Config) {
 			}
 		case <-alive.C:
 			log.Printf("control: session %d timed out", c.sid)
+			c.closeWith("timeout")
+			return
+		case <-c.ctx.Done():
+			return
+		}
+	}
+}
+
+func (c *conn) runInputShare(sc *bufio.Scanner, h Hello) {
+	s := c.s
+	_, hbi, _ := s.timeouts()
+	dead := s.deadTimeout()
+	runCtx, runCancel := context.WithCancel(c.ctx)
+	defer runCancel()
+
+	lines := make(chan []byte, 16)
+	go func() {
+		defer close(lines)
+		for sc.Scan() {
+			b := append([]byte(nil), sc.Bytes()...)
+			select {
+			case lines <- b:
+			case <-runCtx.Done():
+				return
+			}
+		}
+	}()
+
+	type cmdReq struct {
+		cmd string
+		ctx context.Context
+	}
+	cmdQueue := make(chan cmdReq, 4)
+	defer close(cmdQueue)
+
+	var cmdMu sync.Mutex
+	var activeCancel context.CancelFunc
+	enqueue := func(cmd string) {
+		if cmd == "" {
+			cmd = "start"
+		}
+		cmdMu.Lock()
+		if activeCancel != nil {
+			activeCancel()
+		}
+		ctx, cancel := context.WithCancel(runCtx)
+		activeCancel = cancel
+		cmdMu.Unlock()
+		select {
+		case cmdQueue <- cmdReq{cmd: cmd, ctx: ctx}:
+		default:
+			cancel()
+		}
+	}
+	defer func() {
+		cmdMu.Lock()
+		if activeCancel != nil {
+			activeCancel()
+		}
+		cmdMu.Unlock()
+	}()
+
+	replies := make(chan InputShareReply, 4)
+	go func() {
+		for req := range cmdQueue {
+			if req.ctx.Err() != nil {
+				continue
+			}
+			r := s.OnInputShare(req.ctx, h, c.nc.RemoteAddr(), req.cmd)
+			if req.ctx.Err() != nil {
+				continue
+			}
+			select {
+			case replies <- r:
+			case <-runCtx.Done():
+				return
+			}
+		}
+	}()
+
+	initial := h.InputShareAction
+	if initial == "" {
+		initial = "start"
+	}
+	enqueue(initial)
+
+	heartbeat := time.NewTicker(hbi)
+	defer heartbeat.Stop()
+	alive := time.NewTimer(dead)
+	defer alive.Stop()
+
+	for {
+		select {
+		case r := <-replies:
+			if err := c.send(map[string]any{
+				"type":        "inputShare",
+				"state":       r.State,
+				"status":      r.Status,
+				"deviceLabel": r.DeviceLabel,
+				"message":     r.Message,
+			}); err != nil {
+				return
+			}
+		case b, ok := <-lines:
+			if !ok {
+				return
+			}
+			alive.Reset(dead)
+			var m incoming
+			if err := json.Unmarshal(b, &m); err != nil {
+				c.sendError("bad_json", err.Error())
+				continue
+			}
+			switch m.Type {
+			case "inputShareCommand":
+				enqueue(m.Command)
+			case "heartbeat":
+			case "bye":
+				log.Printf("control: tablet input-share said bye (%s)", m.Reason)
+				return
+			case "error":
+				log.Printf("control: tablet error %s: %s", m.Code, m.Message)
+			default:
+				c.sendError("unknown_type", m.Type)
+			}
+		case <-heartbeat.C:
+			var t int64
+			if s.NowMicros != nil {
+				t = s.NowMicros()
+			}
+			if err := c.send(map[string]any{"type": "heartbeat", "t": t}); err != nil {
+				return
+			}
+		case <-alive.C:
+			log.Printf("control: input-share session %d timed out", c.sid)
 			c.closeWith("timeout")
 			return
 		case <-c.ctx.Done():

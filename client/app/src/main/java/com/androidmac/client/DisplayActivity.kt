@@ -15,6 +15,7 @@ import com.androidmac.client.protocol.DisplayConfig
 import com.androidmac.client.protocol.Rect
 import com.androidmac.client.service.DisplaySession
 import com.androidmac.client.ui.*
+import com.androidmac.client.video.AlignControl
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
@@ -34,6 +35,36 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
     private var failure = false
     private lateinit var settings: ClientSettings
 
+    /**
+     * SurfaceFlinger drops the panel to 30 Hz after 250 ms without a new buffer (its idle timer), even with
+     * the SurfaceView's 120 Hz frame-rate vote; DisplayManager keeps reporting 120. A still Mac screen sends
+     * no frames, so the next motion would start at 30 Hz. While video is shown, a 1×1 px view in the corner
+     * (alpha 1/255, drawn in the app window, not over the video layer) is redrawn every [PANEL_TICK_MS] so the
+     * window posts a buffer and the timer restarts. False restores the old behaviour.
+     */
+    private companion object {
+        const val KEEP_PANEL_RATE = true
+        const val PANEL_TICK_MS = 160L
+    }
+    private lateinit var panelTick: View
+    private var tickOn = false
+    private var tickRunning = false
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!tickRunning) return
+            tickOn = !tickOn // a real pixel change, so the draw is not skipped as empty
+            panelTick.setBackgroundColor(Color.argb(if (tickOn) 2 else 1, 0, 0, 0))
+            root.postDelayed(this, PANEL_TICK_MS)
+        }
+    }
+    private fun setPanelTick(on: Boolean) {
+        val want = on && KEEP_PANEL_RATE
+        if (want == tickRunning) return
+        tickRunning = want
+        root.removeCallbacks(tick)
+        if (want) root.postDelayed(tick, PANEL_TICK_MS)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -43,6 +74,8 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
         surface = SurfaceView(this)
         root.addView(surface, FrameLayout.LayoutParams(-1, -1))
         pad = PadView(); root.addView(pad, FrameLayout.LayoutParams(-1, -1))
+        panelTick = View(this).apply { setBackgroundColor(Color.argb(1, 0, 0, 0)) }
+        root.addView(panelTick, FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START))
         // Shown only until the screen is up and on failure; while video runs it would cover the Mac's menu bar.
         statusText = label("연결 준비 중", 15f).apply {
             gravity = Gravity.CENTER; setPadding(dp(22f), dp(12f), dp(22f), dp(12f))
@@ -60,7 +93,7 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
         }
         root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             if (root.width > 0) session?.setOrientation(root.height > root.width)
-            if (config != null && session?.pen?.contact != true) layoutConfig()
+            if (config != null) { if (session?.pen?.contact != true) layoutConfig() else layoutDeferred = true }
         }
         surface.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) { root.doOnLayout { startSession() } }
@@ -72,15 +105,20 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
         event.getToolType(it) == MotionEvent.TOOL_TYPE_STYLUS || event.getToolType(it) == MotionEvent.TOOL_TYPE_ERASER
     }
     /** Stylus must reach the complete drawing area, including beneath the status/exit overlay. */
+    private val padLocation = IntArray(2)
     private fun routeStylus(event: MotionEvent, touch: Boolean) {
         if (touch) pad.requestUnbufferedDispatch(event)
         val local = MotionEvent.obtain(event)
-        val location = IntArray(2); pad.getLocationInWindow(location)
-        local.offsetLocation(-location[0].toFloat(), -location[1].toFloat())
-        session?.finger?.cancel() // the pen takes over from a finger gesture
-        try { session?.pen?.onEvent(local) } finally { local.recycle() }
-        if (session?.pen?.contact != true) layoutConfig()
+        pad.getLocationInWindow(padLocation)
+        local.offsetLocation(-padLocation[0].toFloat(), -padLocation[1].toFloat())
+        val s = session
+        s?.finger?.cancel() // the pen takes over from a finger gesture
+        try { if (s != null) s.batchInput { s.pen.onEvent(local) } } finally { local.recycle() }
+        // Only a layout skipped during a stroke is applied here, not one per hover event (each redrew the pad).
+        if (layoutDeferred && s?.pen?.contact != true) layoutConfig()
     }
+    /** A layout change arrived while the pen touched; apply it once the stroke ends. */
+    private var layoutDeferred = false
     override fun info(info: com.androidmac.client.ui.LinkInfo) = floating.update(info)
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         // A pen touching down on the floating control operates it for that whole gesture instead of the Mac.
@@ -99,6 +137,15 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
     private fun startSession() {
         if (started || isFinishing) return
         started = true
+        // Hover moves are batched to vsync like touch moves (InputConsumer batches HOVER_MOVE), and the
+        // per-event requestUnbufferedDispatch(MotionEvent) covers touch streams only, until ACTION_UP.
+        // The source-class form persists and is checked per pending batch (ViewRootImpl
+        // onBatchedInputEventPending: source & mUnbufferedInputSource). Parents only propagate the
+        // POINTER class bit, so this unbuffers every pointer source (stylus hover included, fingers too,
+        // which the pad already unbuffers per touch). SOURCE_STYLUS would act the same; the annotated
+        // parameter takes a source class. Called here, attached, because before Android 14 an unattached
+        // view ignores it.
+        pad.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER)
         session = DisplaySession(this, this).also {
             it.start(intent.getStringExtra("host") ?: "", intent.getIntExtra("port", 9000), intent.getStringExtra("name") ?: "")
         }
@@ -115,6 +162,7 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
         this.config = config
         layoutConfig()
         requestRate(if (config.hasVideo) config.fps.toFloat() else 120f)
+        setPanelTick(config.hasVideo)
         // Apply layout before declaring ready so input and visible content use the same rectangle.
         suspendCancellableCoroutine<Unit> { c -> root.doOnLayout { if (c.isActive) c.resume(Unit) } }
         return surface.holder.surface
@@ -122,6 +170,7 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
     private fun layoutConfig() {
         val c = config ?: return
         if (root.width <= 0 || root.height <= 0) return
+        layoutDeferred = false
         val rect = if (c.hasVideo) c.videoRect(root.width, root.height) else Rect(0f, 0f, root.width.toFloat(), root.height.toFloat())
         val lp = surface.layoutParams as FrameLayout.LayoutParams
         val w = rect.width.roundToInt(); val h = rect.height.roundToInt()
@@ -133,7 +182,8 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
         val inputRect = c.inputRect(root.width, root.height)
         session?.pen?.rect = inputRect
         session?.finger?.rect = inputRect
-        pad.area = if (c.hasVideo) null else inputRect; pad.invalidate()
+        val area = if (c.hasVideo) null else inputRect
+        if (pad.area != area) { pad.area = area; pad.invalidate() }
     }
     private fun requestRate(fps: Float) {
         val d = display ?: return
@@ -150,12 +200,14 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
         if (text == "화면 연결됨") statusText.visibility = View.GONE
     }
     override fun reconnect(why: String) {
+        setPanelTick(false)
         if (isFinishing) return
         statusText.text = why; statusText.visibility = View.VISIBLE
         // The old session's sockets close first; the Mac waits for it before serving the new one.
         root.postDelayed({ if (!isFinishing && !failure) { session = null; started = false; startSession() } }, 300)
     }
     override fun failed(message: String) {
+        setPanelTick(false)
         failure = true; statusText.text = "연결 종료 · $message"; statusText.visibility = View.VISIBLE
         floating.setMessage("연결 종료 · $message", failed = true)
         pairDialog?.dismiss()
@@ -177,7 +229,7 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
         ), onDismiss = { if (c.isActive) c.resume(false) }, cancelable = false)
         c.invokeOnCancellation { pairDialog?.dismiss() }
     }
-    override fun onStop() { session?.close(); if (!isFinishing) finish(); super.onStop() }
+    override fun onStop() { setPanelTick(false); session?.close(); if (!isFinishing) finish(); super.onStop() }
 
     /**
      * Debug builds only: `adb shell am broadcast -a com.androidmac.client.DEBUG_ORIENTATION --es o portrait`
@@ -195,6 +247,7 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
     private val debuggable get() = applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
     override fun onStart() {
         super.onStart()
+        DebugAlign.register(this)
         if (debuggable) registerReceiver(debugOrientation, android.content.IntentFilter("com.androidmac.client.DEBUG_ORIENTATION"), RECEIVER_EXPORTED)
     }
     override fun onDestroy() {
@@ -212,9 +265,35 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
         override fun onTouchEvent(event: MotionEvent): Boolean {
             requestUnbufferedDispatch(event)
             val s = session ?: return false
-            val handled = s.pen.onEvent(event) || (s.finger.enabled && s.finger.onEvent(event))
-            if (session?.pen?.contact != true) layoutConfig()
+            var handled = false
+            s.batchInput { handled = s.pen.onEvent(event) || (s.finger.enabled && s.finger.onEvent(event)) }
+            if (layoutDeferred && s.pen.contact != true) layoutConfig()
             return handled
         }
+    }
+}
+
+/**
+ * Debug builds only, process-wide (registered once from either activity, kept for the process's life):
+ * `adb shell am broadcast -a com.androidmac.client.DEBUG_ALIGN -p com.androidmac.client --es mode cycle`
+ * cycles the present-time alignment 0 → 1 → 2 every [AlignControl.CYCLE_SECONDS] s; `--es mode 0`
+ * (or 1, 2) stops cycling and fixes that mode. The `perf` log line shows `align N cycle on|off`.
+ */
+object DebugAlign {
+    private var registered = false
+    fun register(context: android.content.Context) {
+        val app = context.applicationContext
+        if (registered || app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE == 0) return
+        registered = true
+        app.registerReceiver(object : android.content.BroadcastReceiver() {
+            override fun onReceive(c: android.content.Context, i: android.content.Intent) {
+                when (val m = i.getStringExtra("mode")) {
+                    "cycle" -> AlignControl.cycling = true
+                    "0", "1", "2" -> { AlignControl.cycling = false; AlignControl.fixed = m.toInt() }
+                    else -> { android.util.Log.w("MacTab", "align control: unknown mode $m"); return }
+                }
+                android.util.Log.i("MacTab", "align control: mode ${i.getStringExtra("mode")} (applied at the next stats second)")
+            }
+        }, android.content.IntentFilter("com.androidmac.client.DEBUG_ALIGN"), android.content.Context.RECEIVER_EXPORTED)
     }
 }

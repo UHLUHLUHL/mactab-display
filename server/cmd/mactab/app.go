@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log"
@@ -34,9 +35,10 @@ const (
 // app is the menu bar state. Settings apply at once: stream settings to the
 // running display, a mode change by reconnecting the tablet.
 type app struct {
-	dir  string
-	path string // settings.json
-	svc  *service
+	dir     string
+	path    string // settings.json
+	svc     *service
+	inShare *inputShareManager
 
 	mu        sync.Mutex
 	set       settings.Settings
@@ -59,12 +61,16 @@ func runApp(dir string, displayID uint32) {
 		}
 	}
 	a := &app{dir: dir, path: filepath.Join(dir, "settings.json")}
+	a.inShare = newInputShareManager(dir, a.refresh)
+	if a.inShare.readStatus().alive() {
+		a.inShare.ensureWatching()
+	}
 	a.set = settings.Load(a.path)
 	menubar.Run(a.action, func() {
 		a.checkPermissions(true)
 		svc, err := startService(serviceOptions{
 			dir: dir, displayID: displayID, gamma: a.set.PressureGamma,
-			open: a.open, approve: a.approve, onSession: a.session,
+			open: a.open, approve: a.approve, onSession: a.session, onInputShare: a.inputShare,
 		})
 		a.mu.Lock()
 		if err != nil {
@@ -79,6 +85,9 @@ func runApp(dir string, displayID uint32) {
 
 // open serves each connection with the settings of that moment.
 func (a *app) open(h session.Hello, remote net.Addr) (session.Display, error) {
+	if a.inShare != nil {
+		a.inShare.stop()
+	}
 	a.mu.Lock()
 	s := a.set
 	a.mu.Unlock()
@@ -138,7 +147,17 @@ func (a *app) approve(h session.Hello, remote net.Addr, code string) bool {
 		h.Device, host, code[:3], code[3:]), 60)
 }
 
+func (a *app) inputShare(ctx context.Context, h session.Hello, _ net.Addr, command string) session.InputShareReply {
+	if a.inShare == nil {
+		return session.InputShareReply{State: "unavailable", Status: "입력 공유를 사용할 수 없습니다"}
+	}
+	return a.inShare.handleRemote(ctx, h, command)
+}
+
 func (a *app) session(device string, started bool) {
+	if started && a.inShare != nil {
+		a.inShare.stop()
+	}
 	a.mu.Lock()
 	if started {
 		a.device = device
@@ -226,7 +245,51 @@ func (a *app) action(action, value string) {
 		if home, err := os.UserHomeDir(); err == nil {
 			menubar.OpenURL("file://" + filepath.Join(home, "Library", "Logs", "MacTab"))
 		}
+	case "inshare_start":
+		if svc != nil && connected {
+			svc.srv.Disconnect()
+		}
+		if a.inShare != nil {
+			go func() {
+				if err := a.inShare.start(true, ""); err != nil {
+					log.Printf("app: input share start: %v", err)
+				}
+				time.Sleep(1500 * time.Millisecond)
+				st := a.inShare.readStatus()
+				if !st.Ready {
+					_ = a.inShare.show()
+				}
+				a.refresh()
+			}()
+		}
+	case "inshare_show":
+		if a.inShare != nil {
+			go func() {
+				if err := a.inShare.show(); err != nil {
+					log.Printf("app: input share show: %v", err)
+				}
+			}()
+		}
+	case "inshare_return":
+		if a.inShare != nil {
+			go func() {
+				if err := a.inShare.returnToMac(); err != nil {
+					log.Printf("app: input share return: %v", err)
+				}
+				a.refresh()
+			}()
+		}
+	case "inshare_stop":
+		if a.inShare != nil {
+			go func() {
+				a.inShare.stop()
+				a.refresh()
+			}()
+		}
 	case "quit":
+		if a.inShare != nil {
+			a.inShare.quit()
+		}
 		if svc != nil {
 			svc.stop()
 		}
@@ -239,8 +302,24 @@ func check(title, action, value string, on bool) menubar.Item {
 	return menubar.Item{Title: title, Action: action, Value: value, Checked: on}
 }
 
+func ifRemoteLabel(remote bool, label string) string {
+	base := "연결됨"
+	if remote {
+		base = "갤럭시탭 조작 중"
+	}
+	if label != "" {
+		return base + " · " + label
+	}
+	return base
+}
+
 // refresh rebuilds the menu from the current state.
 func (a *app) refresh() {
+	var inShareSt inputShareStatus
+	inShareAvail := a.inShare != nil && a.inShare.available()
+	if inShareAvail {
+		inShareSt = a.inShare.readStatus()
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	s := a.set
@@ -262,6 +341,16 @@ func (a *app) refresh() {
 		}
 		add(menubar.Item{Title: line, Disabled: true})
 		icon = menubar.IconConnected
+	case inShareAvail && inShareSt.Enabled && inShareSt.Ready:
+		line := "연결됨 · 입력 공유"
+		if inShareSt.Remote {
+			line = "갤럭시탭 조작 중 · 입력 공유"
+		}
+		if inShareSt.DeviceLabel != "" {
+			line += " (" + inShareSt.DeviceLabel + ")"
+		}
+		add(menubar.Item{Title: line, Disabled: true})
+		icon = menubar.IconConnected
 	default:
 		add(menubar.Item{Title: "대기 중 · 태블릿 앱에서 이 Mac을 고르세요", Disabled: true})
 	}
@@ -273,6 +362,10 @@ func (a *app) refresh() {
 		add(menubar.Item{Title: "⚠︎ 손쉬운 사용 권한 필요(펜·터치 입력) · 설정 열기…", Action: "open", Value: accessibilityURL})
 		icon = menubar.IconAttention
 	}
+	if inShareAvail && inShareSt.Enabled && inShareSt.State == "need_permission" {
+		add(menubar.Item{Title: "⚠︎ 입력 공유 권한 필요 · 설정 열기…", Action: "inshare_show"})
+		icon = menubar.IconAttention
+	}
 	if !a.screenOK || !a.accessOK {
 		add(menubar.Item{Title: "권한 다시 확인", Action: "recheck"})
 	}
@@ -282,6 +375,30 @@ func (a *app) refresh() {
 		check("확장 모니터", "mode", "extend", s.Mode == "extend"),
 		check("펜 타블렛(주 모니터에 그리기)", "mode", "tablet", s.Mode == "tablet"),
 	}})
+	if inShareAvail {
+		var sub []menubar.Item
+		if inShareSt.Enabled {
+			line := inShareSt.Status
+			if inShareSt.Ready {
+				line = ifRemoteLabel(inShareSt.Remote, inShareSt.DeviceLabel)
+			}
+			sub = append(sub, menubar.Item{Title: line, Disabled: true})
+			if inShareSt.Ready {
+				sub = append(sub, menubar.Item{Title: "Mac으로 돌아오기", Action: "inshare_return", Disabled: !inShareSt.Remote})
+			}
+			sub = append(sub, menubar.Item{Title: "입력 공유 중지", Action: "inshare_stop"})
+		} else {
+			sub = append(sub, menubar.Item{Title: "입력 공유 시작", Action: "inshare_start"})
+		}
+		sub = append(sub, menubar.Item{Title: "입력 공유 설정…", Action: "inshare_show"})
+		title := "입력 공유"
+		if inShareSt.Enabled && inShareSt.Ready {
+			title = "입력 공유 (연결됨)"
+		} else if inShareSt.Enabled {
+			title = "입력 공유 (연결 중)"
+		}
+		add(menubar.Item{Title: title, Sub: sub, Checked: inShareSt.Enabled && inShareSt.Ready})
+	}
 	sizes := []menubar.Item{check("태블릿 원본(최대)", "size", "0", s.MaxWidth == 0)}
 	for _, w := range []int{2560, 2220, 1920, 1600, 1480} {
 		sizes = append(sizes, check(fmt.Sprintf("최대 너비 %d", w), "size", strconv.Itoa(w), s.MaxWidth == w))

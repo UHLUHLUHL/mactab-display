@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Build only this additive module. No package installs or existing MacTab build outputs."""
+import argparse
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+BUILD = ROOT / '.build'
+
+
+def run(*args):
+    subprocess.run([str(a) for a in args], check=True, cwd=ROOT)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--android-only', action='store_true')
+    parser.add_argument('--test', action='store_true')
+    parser.add_argument('--release', action='store_true')
+    opt = parser.parse_args()
+    sdk = Path(os.environ.get('ANDROID_HOME', Path.home() / 'Library/Android/sdk'))
+    java = os.environ.get('JAVA_HOME')
+    if not java:
+        java = subprocess.check_output(['/usr/libexec/java_home'], text=True).strip()
+    tools = sdk / 'build-tools/35.0.0'
+    android = sdk / 'platforms/android-35/android.jar'
+    for p in (tools / 'd8', android, Path(java) / 'bin/javac'):
+        if not p.exists():
+            raise SystemExit(f'Required existing tool missing: {p}. No global install was attempted.')
+    classes, dex = BUILD / 'android/classes', BUILD / 'android/dex'
+    if classes.exists(): shutil.rmtree(classes)
+    classes.mkdir(parents=True); dex.mkdir(parents=True, exist_ok=True)
+    sources = sorted((ROOT / 'android/src').rglob('*.java'))
+    run(Path(java) / 'bin/javac', '-source', '8', '-target', '8', '-Xlint:-options',
+        '-cp', android, '-d', classes, *sources)
+    run(tools / 'd8', '--min-api', '33', '--lib', android, '--output', dex, *sorted(classes.rglob('*.class')))
+    helper = BUILD / 'input-share-helper.jar'
+    with zipfile.ZipFile(helper, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.write(dex / 'classes.dex', 'classes.dex')
+    print(f'Built helper: {helper}', flush=True)
+    if opt.android_only: return
+    configuration = 'release' if opt.release else 'debug'
+    common = ['--package-path', ROOT / 'mac', '--scratch-path', BUILD / 'swift', '-c', configuration]
+    run('/usr/bin/swift', 'build', *common)
+    # Command Line Tools ships Swift but may omit XCTest. These core checks need neither Xcode nor dependencies.
+    if opt.test: run('/usr/bin/swift', 'run', *common, '--skip-build', 'InputShareCoreChecks')
+    binary_dir = Path(subprocess.check_output(['/usr/bin/swift', 'build', *map(str, common), '--show-bin-path'], text=True).strip())
+    app = BUILD / 'MacTab Input Share.app'
+    macos, resources = app / 'Contents/MacOS', app / 'Contents/Resources'
+    macos.mkdir(parents=True, exist_ok=True); resources.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(binary_dir / 'MacTabInputShare', macos / 'MacTabInputShare')
+    shutil.copy2(helper, resources / helper.name)
+    shutil.copy2(ROOT / 'third-party/scrcpy-LICENSE', resources / 'scrcpy-LICENSE')
+    shutil.copy2(ROOT / 'third-party/NOTICE.md', resources / 'NOTICE.md')
+    with (app / 'Contents/Info.plist').open('wb') as f:
+        plistlib.dump({
+            'CFBundleName': 'MacTab Input Share', 'CFBundleDisplayName': 'MacTab 입력 공유',
+            'CFBundleIdentifier': 'com.androidmac.mactab.inputshare',
+            'CFBundleExecutable': 'MacTabInputShare', 'CFBundlePackageType': 'APPL',
+            'CFBundleVersion': '1', 'CFBundleShortVersionString': '0.1.0',
+            'LSMinimumSystemVersion': '14.0', 'LSUIElement': True,
+            'NSHighResolutionCapable': True,
+            'CFBundleURLTypes': [{
+                'CFBundleURLName': 'com.androidmac.mactab.inputshare',
+                'CFBundleURLSchemes': ['mactab-inputshare'],
+            }],
+            'NSLocalNetworkUsageDescription': '승인한 Galaxy Tab에 키보드와 마우스 입력을 전달합니다.'
+        }, f)
+    identity = os.environ.get('MACTAB_SIGN', 'MacTab Local')
+    known = subprocess.run(['/usr/bin/security', 'find-certificate', '-c', identity], capture_output=True).returncode == 0
+    run('/usr/bin/codesign', '--force', '--sign', identity if known else '-', app)
+    print(f'Built independent app: {app}', flush=True)
+
+
+if __name__ == '__main__': main()

@@ -3,6 +3,7 @@ package video
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -19,8 +20,9 @@ type Sender struct {
 	done      chan struct{}
 	closeOnce sync.Once
 
-	// Sent and Errors count datagrams; read them only for logging.
-	Sent, Errors uint64
+	// Sent and Errors count datagrams and Frames the frames whose datagrams
+	// have all been handed to the socket; read them only for logging.
+	Sent, Errors, Frames atomic.Uint64
 }
 
 type job struct {
@@ -84,11 +86,12 @@ func (s *Sender) run() {
 			for i, p := range j.pkts {
 				waitUntil(start.Add(time.Duration(j.offsets[i]) * time.Microsecond))
 				if _, err := s.conn.Write(p); err != nil {
-					s.Errors++
+					s.Errors.Add(1) // e.g. ENOBUFS: the datagram is lost on the Mac
 				} else {
-					s.Sent++
+					s.Sent.Add(1)
 				}
 			}
+			s.Frames.Add(1)
 		case <-s.done:
 			return
 		}

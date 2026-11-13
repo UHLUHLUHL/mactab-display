@@ -7,6 +7,16 @@ import android.content.pm.ActivityInfo
 class ClientSettings(context: Context) {
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
+    init {
+        // One-time migration: upgrading from single-mode MacTab should not bypass the new mode picker on launch.
+        if (!prefs.getBoolean("autoConnectDefaultOffMigrated", false)) {
+            prefs.edit()
+                .putBoolean("autoConnect", false)
+                .putBoolean("autoConnectDefaultOffMigrated", true)
+                .apply()
+        }
+    }
+
     var fingerGestures: Boolean
         get() = prefs.getBoolean("fingerGestures", true)
         set(v) = prefs.edit().putBoolean("fingerGestures", v).apply()
@@ -33,6 +43,10 @@ class ClientSettings(context: Context) {
     var lastMac: String
         get() = prefs.getString("lastMac", "") ?: ""
         set(v) = prefs.edit().putString("lastMac", v).apply()
+    /** "display" (extend/tablet monitor) or "inputshare" (Mac keyboard/mouse sharing). */
+    var connectionMode: String
+        get() = prefs.getString("connectionMode", "display") ?: "display"
+        set(v) = prefs.edit().putString("connectionMode", if (v == "inputshare") "inputshare" else "display").apply()
 
     val requestedOrientation: Int get() = when (orientation) {
         "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE

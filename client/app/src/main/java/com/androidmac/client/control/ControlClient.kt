@@ -10,7 +10,7 @@ import java.net.Socket
 
 /** TLS 1.3 (protocol v2 6.5). One reader and one FIFO writer, both on IO dispatchers. Close interrupts blocked IO. */
 class ControlClient {
-    private val plain = Socket()
+    private val plain = Socket().apply { runCatching { trafficClass = com.androidmac.client.touch.TouchSender.TOS_CONTROL } }
     private var socket: Socket = plain
     /** The Mac's certificate fingerprint, known after [connect]. */
     var macFingerprint = ""; private set

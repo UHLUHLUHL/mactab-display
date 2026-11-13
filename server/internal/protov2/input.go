@@ -86,6 +86,10 @@ type Message struct {
 	T2       int64       // MsgTimePong
 	T3       int64       // MsgTimePong
 	Touch    Touch       // MsgTouch
+
+	// RecvUs is the Mac monotonic time (µs) at which the message was read, set by
+	// the receiver for latency logs; it is not on the wire.
+	RecvUs int64
 }
 
 func putHeader(buf []byte, msgType byte, length int, sessionID uint32, configID uint16) {

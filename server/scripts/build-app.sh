@@ -34,6 +34,17 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+if [[ "${SKIP_INPUT_SHARE:-0}" != "1" && -f "../input-share/scripts/build.py" ]]; then
+  echo "building input-share module..."
+  python3 ../input-share/scripts/build.py --release
+  mkdir -p "$OUT/Contents/Helpers"
+  ditto ../input-share/.build/"MacTab Input Share.app" "$OUT/Contents/Helpers/MacTab Input Share.app"
+  LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  if [[ -x "$LSREG" ]]; then
+    "$LSREG" -u ../input-share/.build/"MacTab Input Share.app" >/dev/null 2>&1 || true
+  fi
+  rm -rf ../input-share/.build/"MacTab Input Share.app"
+fi
 # Ad-hoc signatures pin the macOS privacy grants (Screen Recording,
 # Accessibility) to this exact build, so every rebuild needs them again and the
 # old list entry silently stops applying. A fixed local identity keeps them:

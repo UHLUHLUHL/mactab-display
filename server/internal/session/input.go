@@ -7,6 +7,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/luke/android-mac/server/internal/netqos"
 	"github.com/luke/android-mac/server/internal/protov2"
 )
 
@@ -30,6 +31,9 @@ func ServeInputTCP(ln net.Listener, authorize func(token []byte) bool, deliver f
 		}
 		if tc, ok := c.(*net.TCPConn); ok {
 			tc.SetNoDelay(true)
+			// The Mac's ACKs share the air with video: ask for the voice access
+			// category so they are not queued behind it.
+			log.Printf("input tcp %s: %s", c.RemoteAddr(), netqos.Describe(tc, netqos.VO))
 		}
 		go func() {
 			defer c.Close()
@@ -80,8 +84,9 @@ func ReadInputStream(r io.Reader, deliver func(protov2.Message)) error {
 
 // ServeInputUDP answers TimePing for the current session with TimePong to
 // the sender (5). Datagrams carry no session token, so no input is taken from
-// them: all input arrives on the authenticated TCP connection (4.1).
-func ServeInputUDP(pc net.PacketConn, sessionID func() uint32, nowMicros func() int64) error {
+// them: all input arrives on the authenticated TCP connection (4.1). onPing,
+// if set, is told of each ping of the current session (uplink diagnostics).
+func ServeInputUDP(pc net.PacketConn, sessionID func() uint32, nowMicros func() int64, onPing func(sid uint32)) error {
 	buf := make([]byte, 2048)
 	for {
 		n, addr, err := pc.ReadFrom(buf)
@@ -103,6 +108,9 @@ func ServeInputUDP(pc net.PacketConn, sessionID func() uint32, nowMicros func() 
 			}
 			pong := protov2.MarshalTimePong(sid, m.Header.ConfigID, m.T1, t2, nowMicros())
 			pc.WriteTo(pong, addr)
+			if onPing != nil {
+				onPing(sid)
+			}
 			continue
 		}
 	}

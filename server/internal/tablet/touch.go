@@ -67,8 +67,10 @@ func (k *Sink) scroll(t protov2.Touch, x, y float64, ok bool) {
 		return
 	}
 	// Normalised finger movement to points on the Mac display, a little faster than the fingers.
-	dx := float64(t.DX) * k.mapper.Area.Width * k.mapper.Display.Width * scrollGain
-	dy := float64(t.DY) * k.mapper.Area.Height * k.mapper.Display.Height * scrollGain
+	// Opposite to the fingers, like a mouse wheel: the user found content following the fingers
+	// confusing. Subtracting from zero keeps a still axis at +0.
+	dx := 0 - float64(t.DX)*k.mapper.Area.Width*k.mapper.Display.Width*scrollGain
+	dy := 0 - float64(t.DY)*k.mapper.Area.Height*k.mapper.Display.Height*scrollGain
 	if !finite(dx) || !finite(dy) {
 		dx, dy = 0, 0
 	}

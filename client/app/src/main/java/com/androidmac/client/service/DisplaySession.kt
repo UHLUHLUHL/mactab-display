@@ -5,6 +5,7 @@ import android.media.MediaCodec
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
+import android.os.Process
 import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
@@ -70,7 +71,7 @@ class DisplaySession(private val context: Context, private val listener: Listene
     }
     @Volatile private var closed = false
     private var lastHeartbeatUs = 0L
-    @Volatile private var lastKeyRequestUs = 0L
+    private val keyThrottle = KeyframeThrottle()
     @Volatile private var receivedFrames = 0L
     @Volatile private var receivedPackets = 0L
     @Volatile private var lostPackets = 0L
@@ -162,8 +163,12 @@ class DisplaySession(private val context: Context, private val listener: Listene
                 withContext(Dispatchers.IO) { input.connect(host, s.inputTcp, s.inputToken) }
                 scope.launch(Dispatchers.IO) { try { for (bytes in inputQueue) input.send(bytes) } catch (e: Exception) { fail(e) } }
                 acquireWifiLock()
-                scope.launch(Dispatchers.IO) {
-                    try { video!!.receive(address, { packet, now ->
+                // A dedicated display-priority thread rather than the shared IO pool: every frame passes
+                // through it on the way to the decoder. It ends when close() closes the socket.
+                val receiver = video!!
+                kotlin.concurrent.thread(name = "MacTab-video-rx") {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+                    try { receiver.receive(address, { packet, now ->
                         val a = assembler
                         if (packet.sessionId == s.id) { countPacket(packet.packetSeq); a?.accept(packet, now) }
                     }, { now -> assembler?.let { it.poll(now); it.assembling() } ?: false }) } catch (e: Exception) { fail(e) }
@@ -216,6 +221,7 @@ class DisplaySession(private val context: Context, private val listener: Listene
                     val d = VideoDecoder(c, surface, {
                         scope.launch { if (config?.id == c.id) { gate.rendered(c.id); syncInput() } }
                     }, { reason -> assembler?.recover(reason) }, ::fail)
+                    d.clockOffsetUs = offsetUs
                     decoder = d
                     d.start()
                     assembler = FrameAssembler(session!!.id, c.id, {
@@ -241,20 +247,49 @@ class DisplaySession(private val context: Context, private val listener: Listene
         finger.enabled = gate.enabled && fingerAllowed
         if (pen.enabled && !wasEnabled) listener.status(if (config?.hasVideo == true) "화면 연결됨" else "펜 타블렛 · 맥 화면을 보며 그리세요")
     }
+    private val inputBatch = java.io.ByteArrayOutputStream(1024)
+    private var batching = false
+    /**
+     * UI thread. The input messages [block] produces (one MotionEvent: samples, state changes) leave as
+     * one TCP write instead of one channel hop and write each. Same bytes in the same order on the wire.
+     */
+    fun batchInput(block: () -> Unit) {
+        if (batching) { block(); return }
+        batching = true; inputBatch.reset()
+        try { block() } finally {
+            batching = false
+            if (inputBatch.size() > 0) queueInput(inputBatch.toByteArray())
+        }
+    }
     private fun sendInput(bytes: ByteArray) {
+        if (batching) inputBatch.write(bytes) else queueInput(bytes)
+    }
+    private fun queueInput(bytes: ByteArray) {
         if (!closed && inputQueue.trySend(bytes).isFailure) fail(IllegalStateException("입력 전송이 밀려 연결을 종료했습니다"))
     }
     private fun sendControl(m: JSONObject) {
         if (!closed && controlQueue.trySend(m).isFailure) fail(IllegalStateException("제어 전송 대기열이 가득 찼습니다"))
     }
-    @Synchronized private fun requestKeyframe(reason: String) {
+    /** Any thread (the assembler calls it from the receive thread). */
+    private fun requestKeyframe(reason: String) {
         if (reason != "waiting_idr") Log.i("MacTab", "video recovery: $reason ${assembler?.lastMiss ?: ""}")
         val c = config ?: return
         if (!c.hasVideo || closed) return
-        val now = UptimeClock.nowUs()
-        if (now - lastKeyRequestUs < 200_000) return
-        lastKeyRequestUs = now
-        sendControl(JSONObject().put("type", "keyframeRequest").put("configId", c.id)
+        when (val delayUs = keyThrottle.request(UptimeClock.nowUs())) {
+            KeyframeThrottle.SEND_NOW -> sendKeyframeRequest(c.id, reason)
+            KeyframeThrottle.ALREADY_PLANNED -> Unit
+            // Inside the rate limit: send once when it ends if the IDR is still missing, instead of
+            // leaving the screen frozen until the next 1 s heartbeat retry.
+            else -> scope.launch {
+                delay((delayUs + 999) / 1000)
+                val now = config
+                val still = !closed && active && now?.hasVideo == true && assembler?.waitingForIdr == true
+                if (keyThrottle.fire(UptimeClock.nowUs(), still) && now != null) sendKeyframeRequest(now.id, "$reason (deferred)")
+            }
+        }
+    }
+    private fun sendKeyframeRequest(configId: Int, reason: String) {
+        sendControl(JSONObject().put("type", "keyframeRequest").put("configId", configId)
             .put("lastGoodFrameId", assembler?.lastGoodFrameId ?: 0).put("reason", reason))
     }
     private fun countPacket(seq: Long) {
@@ -296,7 +331,9 @@ class DisplaySession(private val context: Context, private val listener: Listene
             arrival?.let { stats.put("arrivalP50Us", it.p50).put("arrivalP95Us", it.p95).put("arrivalMaxUs", it.max) }
             val decode = d?.decodeLatency?.take()
             decode?.let { stats.put("decodeP50Us", it.p50).put("decodeP95Us", it.p95) }
+            if (d != null) perf(d, stats, decode, arrival)
             sendControl(stats)
+            alignSwitched = AlignControl.tick() // after the window was read, so a window has one mode
             val c = config
             val currentMa = batteryCurrentMa()
             if (debuggable) Log.i("MacTab", "power: battery ${currentMa ?: "?"} mA, display ${stats.getDouble("displayFps")} fps")
@@ -311,9 +348,72 @@ class DisplaySession(private val context: Context, private val listener: Listene
             if (active && assembler?.waitingForIdr == true) requestKeyframe("waiting_idr")
         }
     }
+    private var prevStutters = 0L
+    private var perfDecoder: VideoDecoder? = null
+    private val prevBands = LongArray(PERF_COUNTERS)
+    /**
+     * Splits the tablet end of the pipeline into stages: input wait (queued → codec input buffer), codec
+     * (input → output), render (output → estimated present), display interval, and capture → estimated
+     * present. "~" marks Choreographer estimates, not measured present times (see VideoDecoder.rendered).
+     * Optional `stats` fields (protocol: additions only) and one `perf` log line a second.
+     */
+    private fun perf(d: VideoDecoder, stats: JSONObject, decode: LatencyWindow.Summary?, arrival: LatencyWindow.Summary?) {
+        val wait = d.inputWait.take(); val codec = d.codecLatency.take(); val render = d.renderLatency.take()
+        val interval = d.displayInterval.take(); val shown = d.captureToDisplay.take()
+        val callback = d.renderCallback.take()
+        if (d !== perfDecoder) { perfDecoder = d; prevStutters = 0; prevBands.fill(0); prevDecodedForPerf = 0 } // a new decoder counts from zero
+        val frames = d.decodedFrames - prevDecodedForPerf; prevDecodedForPerf = d.decodedFrames
+        val stutters = d.stutters; val newStutters = stutters - prevStutters; prevStutters = stutters
+        // Counters since the previous second: callback overlaps, predicted overlaps, four interval bands,
+        // then one per alignment branch (PresentAligner.BRANCH_NAMES).
+        val b = d.alignBranches
+        val now = LongArray(PERF_COUNTERS) {
+            when (it) {
+                0 -> d.overlappedFrames; 1 -> d.predictedOverlaps
+                2 -> d.interval8; 3 -> d.interval16; 4 -> d.interval33; 5 -> d.intervalLonger
+                else -> b.get(it - 6)
+            }
+        }
+        val delta = LongArray(now.size) { now[it] - prevBands[it] }; now.copyInto(prevBands)
+        val shownIntervals = maxOf(1L, delta[2] + delta[3] + delta[4] + delta[5])
+        fun pct(i: Int) = delta[i] * 100 / shownIntervals
+        // The mode the whole window ran under; "switched" marks the first window after a change, which
+        // still holds frames decided under the previous mode.
+        val mode = AlignControl.current
+        stats.put("overlappedFrames", delta[0]).put("predictedOverlaps", delta[1])
+            .put("interval8Pct", pct(2)).put("interval16Pct", pct(3)).put("interval33Pct", pct(4)).put("intervalLongerPct", pct(5))
+            .put("alignMode", mode).put("alignCycling", AlignControl.cycling).put("alignSwitched", alignSwitched)
+        val branchText = StringBuilder()
+        for (i in PresentAligner.BRANCH_NAMES.indices) {
+            val name = PresentAligner.BRANCH_NAMES[i]
+            stats.put("align" + name.replaceFirstChar { it.uppercase() }, delta[6 + i])
+            branchText.append(if (i == 0) "" else "/").append(delta[6 + i])
+        }
+        wait?.let { stats.put("inputWaitP50Us", it.p50).put("inputWaitP95Us", it.p95) }
+        codec?.let { stats.put("codecP50Us", it.p50).put("codecP95Us", it.p95).put("codecMaxUs", it.max) }
+        render?.let { stats.put("renderP50Us", it.p50).put("renderP95Us", it.p95) }
+        callback?.let { stats.put("renderCallbackP50Us", it.p50).put("renderCallbackP95Us", it.p95) }
+        interval?.let { stats.put("displayIntervalP50Us", it.p50).put("displayIntervalP95Us", it.p95).put("displayIntervalMaxUs", it.max) }
+        stats.put("displayStutters", newStutters)
+        shown?.let { stats.put("captureToDisplayP50Us", it.p50).put("captureToDisplayP95Us", it.p95) }
+        if (d.lowLatencySet.isNotEmpty()) stats.put("decoderLowLatencySet", d.lowLatencySet)
+        if (decode == null && interval == null) return // still screen: nothing to report
+        fun ms(s: LatencyWindow.Summary?) = s?.let { "%.1f/%.1f".format(it.p50 / 1000.0, it.p95 / 1000.0) } ?: "-"
+        Log.i("MacTab", "perf align $mode cycle ${if (AlignControl.cycling) "on" else "off"}${if (alignSwitched) " switched" else ""} " +
+            "p50/p95 ms: arrival ${ms(arrival)} wait ${ms(wait)} codec ${ms(codec)} " +
+            "render~ ${ms(render)} cb ${ms(callback)} capture→shown~ ${ms(shown)} interval~ ${ms(interval)} max ${interval?.let { "%.1f".format(it.max / 1000.0) } ?: "-"} " +
+            "stutters $newStutters overlapped ${delta[0]} predicted ${delta[1]} " +
+            "branches off/natural/deferred/replaced/noVsync/noTimeline $branchText " +
+            "bands 8/16/33/longer ${pct(2)}/${pct(3)}/${pct(4)}/${pct(5)}% " +
+            "frames $frames set ${d.lowLatencySet}")
+    }
+    private var alignSwitched = false
+    private var prevDecodedForPerf = 0L
+    private companion object { const val PERF_COUNTERS = 6 + PresentAligner.BRANCHES }
     private suspend fun startClock(address: InetAddress, s: SessionInfo) {
         // connect() on a DatagramSocket is network I/O; on the main thread StrictMode throws.
-        val socket = withContext(Dispatchers.IO) { DatagramSocket().apply { connect(address, s.inputUdp) } }; ping = socket
+        val socket = withContext(Dispatchers.IO) { DatagramSocket().apply {
+            runCatching { trafficClass = com.androidmac.client.touch.TouchSender.TOS_INTERACTIVE }; connect(address, s.inputUdp) } }; ping = socket
         scope.launch(Dispatchers.IO) {
             try {
                 val bytes = ByteArray(64); val datagram = DatagramPacket(bytes, bytes.size)
@@ -332,6 +432,7 @@ class DisplaySession(private val context: Context, private val listener: Listene
                                 clockSamples.add(Triple(t4, rtt, ((t2 - t1) + (t3 - t4)) / 2))
                                 while (clockSamples.isNotEmpty() && t4 - clockSamples.first().first > 30_000_000) clockSamples.removeFirst()
                                 val best = clockSamples.minBy { it.second }; offsetUs = best.third; uncertaintyUs = best.second / 2
+                                decoder?.clockOffsetUs = best.third
                             }
                         }
                     }
@@ -380,6 +481,7 @@ class DisplaySession(private val context: Context, private val listener: Listene
         // is the final release mechanism if the input socket is blocked.
         finger.cancel(); finger.enabled = false
         pen.reset(); gate.close(); closed = true
+        keyThrottle.cancel()
         inputQueue.close(); controlQueue.close()
         decoder?.stop(); decoder = null; assembler = null
         video?.close(); ping?.close()

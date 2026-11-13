@@ -44,8 +44,29 @@ object CodecCatalog {
             caps.videoCapabilities.areSizeAndRateSupported(c.width, c.height, c.fps.toDouble())
     } ?: error("${c.codec} ${c.width}×${c.height} ${c.fps}fps 하드웨어 디코더가 없습니다")
 
-    fun format(c: DisplayConfig, info: MediaCodecInfo) = MediaFormat.createVideoFormat(mime(c.codec), c.width, c.height).apply {
-        setInteger(MediaFormat.KEY_PRIORITY, 0)
+    fun isQualcomm(info: MediaCodecInfo) = info.name.lowercase().let { it.startsWith("c2.qti") || it.startsWith("omx.qcom") }
+
+    /**
+     * Low-latency option sets, most aggressive first; [VideoDecoder] steps down when `configure` refuses one.
+     * Qualcomm only, after Moonlight (`MediaCodecHelper.setDecoderLowLatencyOptions`):
+     * [TIER_FULL] adds `KEY_OPERATING_RATE = Short.MAX_VALUE` (decoder clock up) in place of `KEY_PRIORITY`,
+     * which some decoders reject together with it, plus decode-order output (`picture-order`, the Mac never
+     * reorders); [TIER_ORDER] keeps only the latter. [TIER_BASE] is the original set.
+     */
+    fun tiers(info: MediaCodecInfo) = if (isQualcomm(info)) listOf(TIER_FULL, TIER_ORDER, TIER_BASE) else listOf(TIER_BASE)
+    const val TIER_BASE = 0
+    const val TIER_ORDER = 1
+    const val TIER_FULL = 2
+    fun tierName(tier: Int) = when (tier) {
+        TIER_FULL -> "operating-rate+picture-order"
+        TIER_ORDER -> "picture-order"
+        else -> "base"
+    }
+
+    fun format(c: DisplayConfig, info: MediaCodecInfo, tier: Int = TIER_BASE) = MediaFormat.createVideoFormat(mime(c.codec), c.width, c.height).apply {
+        if (tier >= TIER_FULL) setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+        else setInteger(MediaFormat.KEY_PRIORITY, 0)
+        if (tier >= TIER_ORDER) setInteger("vendor.qti-ext-dec-picture-order.enable", 1)
         setInteger(MediaFormat.KEY_FRAME_RATE, c.fps)
         setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, PacketParser.MAX_FRAGMENTS * PacketParser.MAX_PAYLOAD)
         setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)

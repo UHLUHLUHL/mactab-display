@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/luke/android-mac/server/internal/macvideo"
+	"github.com/luke/android-mac/server/internal/netqos"
 	"github.com/luke/android-mac/server/internal/session"
 	"github.com/luke/android-mac/server/internal/tablet"
 	"github.com/luke/android-mac/server/internal/video"
@@ -114,6 +115,7 @@ func open(opt Options, prof *profiles, h session.Hello, remote net.Addr) (*Displ
 		return nil, err
 	}
 	conn.SetWriteBuffer(4 << 20)
+	log.Printf("extend: video socket %s", netqos.Describe(conn, netqos.VI))
 
 	// HiDPI: the panel's pixels at 2× backing, e.g. 2960×1848 → 1480×924 pt.
 	disp, err := macvideo.NewDisplay(pw/2, ph/2, float64(choice.FPS), opt.PPI)
@@ -490,39 +492,58 @@ func (d *Display) Close() {
 		d.frames.Load(), d.keyframes.Load(), d.skipped.Load())
 }
 
+// report logs frame production once a second (only while something moves) and
+// the averaged stage summary every five seconds.
 func (d *Display) report() {
-	t := time.NewTicker(5 * time.Second)
+	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	var lastF, lastB uint64
-	var last macvideo.Stats
+	var last, last1 macvideo.Stats // at the previous 5 s and 1 s line
+	var encMax uint64              // largest capture→encoded since the 5 s line (Stats resets its own max)
 	var lastPipe *macvideo.Pipeline
-	for {
+	var prevDefer, prevSent, prevErr uint64
+	for tick := 1; ; tick++ {
 		select {
 		case <-t.C:
-			f, b := d.frames.Load(), d.bytes.Load()
-			log.Printf("extend: %.1f fps, %.1f Mbps, %d keyframes, %d encode deferrals",
-				float64(f-lastF)/5, float64(b-lastB)*8/5/1e6, d.keyframes.Load(), d.skipped.Load())
-			lastF, lastB = f, b
-			d.mu.Lock()
-			p := d.pipe
-			d.mu.Unlock()
-			if p != lastPipe { // restarted: counters begin again
-				last, lastPipe = macvideo.Stats{}, p
-			}
-			if p != nil {
-				s := p.Stats()
-				enc := s.Encoded - last.Encoded
-				avg := 0.0
-				if enc > 0 {
-					avg = float64(s.EncodeUsSum-last.EncodeUsSum) / float64(enc) / 1000
-				}
-				log.Printf("extend: stages per s: capture %.1f outputs (%.1f new, %.1f idle, %.1f refreshes skipped), %.1f encodes; capture→encoded %.2f ms avg, %.2f ms max",
-					float64(s.Callbacks-last.Callbacks)/5, float64(s.Complete-last.Complete)/5, float64(s.Idle-last.Idle)/5,
-					float64(s.SkippedRefreshes-last.SkippedRefreshes)/5, float64(s.Encodes-last.Encodes)/5, avg, float64(s.EncodeUsMax)/1000)
-				last = s
-			}
 		case <-d.done:
 			return
+		}
+		d.mu.Lock()
+		p := d.pipe
+		d.mu.Unlock()
+		if p != lastPipe { // restarted: counters begin again
+			last, last1, encMax, lastPipe = macvideo.Stats{}, macvideo.Stats{}, 0, p
+		}
+		var s macvideo.Stats
+		if p != nil {
+			s = p.Stats()
+			encMax = max(encMax, s.EncodeUsMax)
+		}
+		deferred, sent, errs := d.skipped.Load(), d.sender.Frames.Load(), d.sender.Errors.Load()
+		// Idle outputs alone (a still screen) do not make a line.
+		if line := (s.Complete - last1.Complete) + (deferred - prevDefer) + (sent - prevSent) + (errs - prevErr); line > 0 {
+			log.Printf("extend: 1s: capture %d outputs (%d new), %d encodes, %d deferred for send backlog, %d frames sent, %d send errors (%d total)",
+				s.Callbacks-last1.Callbacks, s.Complete-last1.Complete, s.Encodes-last1.Encodes,
+				deferred-prevDefer, sent-prevSent, errs-prevErr, errs)
+		}
+		last1, prevDefer, prevSent, prevErr = s, deferred, sent, errs
+		if tick%5 != 0 {
+			continue
+		}
+		f, b := d.frames.Load(), d.bytes.Load()
+		log.Printf("extend: %.1f fps, %.1f Mbps, %d keyframes, %d encode deferrals, %d send errors",
+			float64(f-lastF)/5, float64(b-lastB)*8/5/1e6, d.keyframes.Load(), deferred, errs)
+		lastF, lastB = f, b
+		if p != nil {
+			enc := s.Encoded - last.Encoded
+			avg := 0.0
+			if enc > 0 {
+				avg = float64(s.EncodeUsSum-last.EncodeUsSum) / float64(enc) / 1000
+			}
+			log.Printf("extend: stages per s: capture %.1f outputs (%.1f new, %.1f idle, %.1f refreshes skipped), %.1f encodes; capture→encoded %.2f ms avg, %.2f ms max",
+				float64(s.Callbacks-last.Callbacks)/5, float64(s.Complete-last.Complete)/5, float64(s.Idle-last.Idle)/5,
+				float64(s.SkippedRefreshes-last.SkippedRefreshes)/5, float64(s.Encodes-last.Encodes)/5, avg, float64(encMax)/1000)
+			last, encMax = s, 0
 		}
 	}
 }

@@ -12,6 +12,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"flag"
 	"fmt"
 	"log"
@@ -29,7 +30,9 @@ import (
 	"github.com/luke/android-mac/server/internal/macvideo"
 	"github.com/luke/android-mac/server/internal/menubar"
 	"github.com/luke/android-mac/server/internal/monoclock"
+	"github.com/luke/android-mac/server/internal/netqos"
 	"github.com/luke/android-mac/server/internal/pairing"
+	"github.com/luke/android-mac/server/internal/protov2"
 	"github.com/luke/android-mac/server/internal/session"
 	"github.com/luke/android-mac/server/internal/tablet"
 )
@@ -130,13 +133,14 @@ func main() {
 }
 
 type serviceOptions struct {
-	dir       string
-	unpair    bool
-	displayID uint32
-	gamma     float64
-	open      func(session.Hello, net.Addr) (session.Display, error) // nil: tablet mode only
-	approve   func(session.Hello, net.Addr, string) bool
-	onSession func(device string, started bool)
+	dir          string
+	unpair       bool
+	displayID    uint32
+	gamma        float64
+	open         func(session.Hello, net.Addr) (session.Display, error) // nil: tablet mode only
+	approve      func(session.Hello, net.Addr, string) bool
+	onSession    func(device string, started bool)
+	onInputShare func(ctx context.Context, h session.Hello, remote net.Addr, command string) session.InputShareReply
 }
 
 type service struct {
@@ -181,6 +185,7 @@ func startService(opt serviceOptions) (*service, error) {
 	engine := session.NewEngine(sink, func(c session.Config) {
 		sink.SetMapper(tablet.Mapper{Display: c.Display, Area: c.Area})
 	})
+	engine.NowMicros = monoclock.NowMicros // pen input latency log
 	go engine.Run()
 
 	inTCP, err := net.Listen("tcp", ":0")
@@ -190,6 +195,9 @@ func startService(opt serviceOptions) (*service, error) {
 	inUDP, err := net.ListenPacket("udp", ":0")
 	if err != nil {
 		return nil, fmt.Errorf("input udp: %w", err)
+	}
+	if uc, ok := inUDP.(*net.UDPConn); ok {
+		log.Printf("input udp (clock pong): %s", netqos.Describe(uc, netqos.VO))
 	}
 	ctrlLn, err := net.Listen("tcp", fmt.Sprintf(":%d", controlPort))
 	if err != nil {
@@ -203,17 +211,22 @@ func startService(opt serviceOptions) (*service, error) {
 		Target:       target,
 		Open:         opt.open,
 		OnSession:    opt.onSession,
+		OnInputShare: opt.onInputShare,
 		NowMicros:    monoclock.NowMicros,
 		InputTCPPort: inTCP.Addr().(*net.TCPAddr).Port,
 		InputUDPPort: inUDP.LocalAddr().(*net.UDPAddr).Port,
 	}
 	go func() {
-		if err := session.ServeInputTCP(inTCP, srv.InputAuthorized, engine.Deliver); err != nil {
+		deliver := func(m protov2.Message) {
+			m.RecvUs = monoclock.NowMicros()
+			engine.Deliver(m)
+		}
+		if err := session.ServeInputTCP(inTCP, srv.InputAuthorized, deliver); err != nil {
 			log.Printf("input tcp: %v", err)
 		}
 	}()
 	go func() {
-		if err := session.ServeInputUDP(inUDP, engine.SessionID, monoclock.NowMicros); err != nil {
+		if err := session.ServeInputUDP(inUDP, engine.SessionID, monoclock.NowMicros, srv.NotePing); err != nil {
 			log.Printf("input udp: %v", err)
 		}
 	}()

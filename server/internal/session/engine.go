@@ -55,6 +55,12 @@ type Engine struct {
 
 	// ActivateTimeout may be changed before Run (tests).
 	ActivateTimeout time.Duration
+	// NowMicros, if set before Run, is the Mac monotonic clock (the one clock pings
+	// answer with) and enables the pen input latency log; messages need RecvUs.
+	NowMicros func() int64
+
+	clock clockOffset
+	lat   latencyWindow // owned by Run
 
 	in   chan protov2.Message
 	cmd  chan func()
@@ -115,6 +121,9 @@ func (e *Engine) Run() {
 			if e.proc != nil {
 				e.proc.Tick(now)
 				e.proc.Handle(m, now)
+				if e.NowMicros != nil && (m.Header.MsgType != protov2.MsgPenSamples || m.Header.ConfigID == e.proc.ConfigID()) {
+					e.measure(&m, e.NowMicros())
+				}
 			}
 			e.settle(now)
 		case f := <-e.cmd:

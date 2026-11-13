@@ -18,17 +18,93 @@ static MBTarget *gTarget;
 static NSString *gPendingMenu;
 static int gIcon;
 
-static NSString *symbolFor(int state) {
-    switch (state) {
-    case 1: return @"rectangle.on.rectangle";
-    case 2: return @"exclamationmark.triangle";
-    default: return @"rectangle.dashed";
+static void mbAddSmoothClosedPath(CGMutablePathRef path, const CGPoint *pts, size_t n) {
+    if (n < 3) return;
+    CGPoint mid0 = CGPointMake((pts[n - 1].x + pts[0].x) * 0.5, (pts[n - 1].y + pts[0].y) * 0.5);
+    CGPathMoveToPoint(path, NULL, mid0.x, mid0.y);
+    for (size_t i = 0; i < n; i++) {
+        CGPoint cur = pts[i];
+        CGPoint next = pts[(i + 1) % n];
+        CGPoint mid = CGPointMake((cur.x + next.x) * 0.5, (cur.y + next.y) * 0.5);
+        CGPathAddQuadCurveToPoint(path, NULL, cur.x, cur.y, mid.x, mid.y);
     }
+    CGPathCloseSubpath(path);
+}
+
+static NSImage *statusIconFor(int state) {
+    // Monochrome line-art silhouette of MacTab's Apple + Android icon at 18x18pt.
+    // Template rendering lets macOS tint the alpha mask cleanly (white on dark menu bars).
+    NSImage *img = [NSImage imageWithSize:NSMakeSize(18.0, 18.0) flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
+        static const CGPoint appleBody[] = {
+            {11.14, 1.01}, {12.05, 1.41}, {12.95, 2.50}, {12.50, 2.42}, {11.95, 2.53}, {11.55, 2.92},
+            {11.46, 3.48}, {11.88, 4.10}, {13.20, 4.86}, {13.22, 5.20}, {12.32, 6.54}, {12.04, 7.61},
+            {12.28, 9.12}, {13.22, 10.52}, {13.22, 10.75}, {11.42, 11.87}, {11.25, 12.28}, {11.40, 12.86},
+            {11.11, 12.94}, {10.29, 12.85}, {8.91, 12.16}, {8.14, 12.03}, {6.14, 12.94}, {4.91, 13.02},
+            {4.16, 12.81}, {3.09, 12.12}, {2.34, 11.29}, {1.81, 10.37}, {1.44, 9.18}, {1.38, 8.02},
+            {1.98, 5.68}, {3.48, 2.95}, {4.59, 1.58}, {5.52, 1.02}, {6.16, 1.02}, {7.67, 1.65},
+            {8.59, 1.73}, {10.25, 1.11}, {11.13, 1.00}
+        };
+        static const CGPoint appleLeaf[] = {
+            {8.26, 12.75}, {9.19, 12.96}, {10.14, 13.56}, {10.90, 14.41}, {11.51, 15.55}, {11.70, 16.58},
+            {11.58, 17.00}, {10.55, 16.85}, {9.39, 16.14}, {8.58, 15.25}, {8.02, 14.19}, {7.91, 12.97},
+            {8.01, 12.76}, {8.25, 12.74}
+        };
+        static const CGPoint androidBody[] = {
+            {12.49, 2.45}, {13.41, 2.83}, {14.17, 3.57}, {14.32, 4.22}, {14.13, 4.67}, {15.25, 5.85},
+            {15.72, 6.85}, {15.92, 8.06}, {15.70, 9.28}, {15.22, 10.15}, {14.06, 11.18}, {14.17, 11.78},
+            {13.91, 12.30}, {12.55, 13.22}, {12.12, 13.28}, {11.60, 13.09}, {11.27, 12.56}, {11.48, 11.81},
+            {12.85, 10.96}, {13.48, 10.77}, {12.39, 9.33}, {12.04, 7.78}, {12.19, 6.92}, {12.54, 6.13},
+            {13.63, 4.92}, {13.26, 4.87}, {11.90, 4.10}, {11.59, 3.78}, {11.46, 3.38}, {11.75, 2.68},
+            {12.48, 2.44}
+        };
+
+        CGContextRef c = [[NSGraphicsContext currentContext] CGContext];
+        CGContextSaveGState(c);
+        CGMutablePathRef outline = CGPathCreateMutable();
+        mbAddSmoothClosedPath(outline, appleBody, sizeof(appleBody) / sizeof(appleBody[0]));
+        mbAddSmoothClosedPath(outline, appleLeaf, sizeof(appleLeaf) / sizeof(appleLeaf[0]));
+        mbAddSmoothClosedPath(outline, androidBody, sizeof(androidBody) / sizeof(androidBody[0]));
+
+        CGContextSetRGBStrokeColor(c, 0.0, 0.0, 0.0, 1.0);
+        CGContextSetRGBFillColor(c, 0.0, 0.0, 0.0, 1.0);
+        CGContextSetLineWidth(c, 1.22);
+        CGContextSetLineJoin(c, kCGLineJoinRound);
+        CGContextSetLineCap(c, kCGLineCapRound);
+        CGContextAddPath(c, outline);
+        CGContextStrokePath(c);
+        CGPathRelease(outline);
+
+        // Android antennae
+        CGContextMoveToPoint(c, 15.22, 10.02);
+        CGContextAddLineToPoint(c, 16.58, 10.92);
+        CGContextMoveToPoint(c, 15.22, 6.12);
+        CGContextAddLineToPoint(c, 16.58, 5.22);
+        CGContextStrokePath(c);
+
+        // Android eyes
+        const CGFloat eyeR = 0.64;
+        CGContextFillEllipseInRect(c, CGRectMake(14.05 - eyeR, 9.26 - eyeR, eyeR * 2.0, eyeR * 2.0));
+        CGContextFillEllipseInRect(c, CGRectMake(14.05 - eyeR, 6.89 - eyeR, eyeR * 2.0, eyeR * 2.0));
+
+        // Attention indicator (! badge in upper-left empty corner) when permissions or errors need action
+        if (state == 2) {
+            CGContextSetLineWidth(c, 1.45);
+            CGContextMoveToPoint(c, 2.2, 16.6);
+            CGContextAddLineToPoint(c, 2.2, 14.3);
+            CGContextStrokePath(c);
+            const CGFloat dotR = 0.72;
+            CGContextFillEllipseInRect(c, CGRectMake(2.2 - dotR, 12.6 - dotR, dotR * 2.0, dotR * 2.0));
+        }
+
+        CGContextRestoreGState(c);
+        return YES;
+    }];
+    img.template = YES;
+    return img;
 }
 
 static void applyIcon(void) {
-    NSImage *img = [NSImage imageWithSystemSymbolName:symbolFor(gIcon) accessibilityDescription:@"MacTab"];
-    img.template = YES;
+    NSImage *img = statusIconFor(gIcon);
     gItem.button.image = img;
 }
 

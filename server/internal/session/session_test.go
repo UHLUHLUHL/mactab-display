@@ -441,7 +441,7 @@ func TestUDPTimePing(t *testing.T) {
 	clock := int64(1000)
 	var mu sync.Mutex
 	now := func() int64 { mu.Lock(); defer mu.Unlock(); clock += 5; return clock }
-	go ServeInputUDP(pc, func() uint32 { return 9 }, now)
+	go ServeInputUDP(pc, func() uint32 { return 9 }, now, nil)
 
 	c, err := net.Dial("udp", pc.LocalAddr().String())
 	if err != nil {
@@ -504,5 +504,54 @@ func TestEngineRoutesTouch(t *testing.T) {
 	defer sink.mu.Unlock()
 	if !reflect.DeepEqual(sink.touches, []byte{protov2.TouchLeftDown}) || sink.resets != 1 {
 		t.Errorf("touches %v resets %d", sink.touches, sink.resets)
+	}
+}
+
+func TestInputShareControlFlow(t *testing.T) {
+	// Unavailable when callback is not wired.
+	rNoHandler := newRig(t, nil)
+	tbErr := rNoHandler.dial(`{"type":"hello","proto":2,"device":"SM-X910","mode":"inputshare"}`)
+	if m := tbErr.expectType("error"); m["code"] != "unsupported_config" {
+		t.Fatalf("unexpected error: %v", m)
+	}
+
+	var cmds []string
+	var cmdsMu sync.Mutex
+	r := newRig(t, func(s *Server) {
+		s.OnInputShare = func(_ context.Context, h Hello, _ net.Addr, cmd string) InputShareReply {
+			cmdsMu.Lock()
+			cmds = append(cmds, h.Device+":"+cmd)
+			cmdsMu.Unlock()
+			if cmd == "stop" {
+				return InputShareReply{State: "stopped", Status: "중지됨"}
+			}
+			return InputShareReply{State: "ready", Status: "준비됨", DeviceLabel: "SM_X910"}
+		}
+	})
+
+	// Existing session should be replaced before starting Input Share.
+	existing := r.connect()
+	tb := r.dial(`{"type":"hello","proto":2,"device":"SM-X910","mode":"inputshare"}`)
+	if bye := existing.expectType("bye"); bye["reason"] != "replaced" {
+		t.Fatalf("expected old session replaced, got %v", bye)
+	}
+	first := tb.expectType("inputShare")
+	if first["state"] != "ready" || first["deviceLabel"] != "SM_X910" {
+		t.Fatalf("unexpected first reply: %v", first)
+	}
+	tb.sendLine(`{"type":"inputShareCommand","command":"status"}`)
+	if st := tb.expectType("inputShare"); st["state"] != "ready" {
+		t.Fatalf("unexpected status reply: %v", st)
+	}
+	tb.sendLine(`{"type":"inputShareCommand","command":"stop"}`)
+	if stopped := tb.expectType("inputShare"); stopped["state"] != "stopped" {
+		t.Fatalf("unexpected stop reply: %v", stopped)
+	}
+	tb.sendLine(`{"type":"bye","reason":"done"}`)
+
+	cmdsMu.Lock()
+	defer cmdsMu.Unlock()
+	if !reflect.DeepEqual(cmds, []string{"SM-X910:start", "SM-X910:status", "SM-X910:stop"}) {
+		t.Fatalf("commands %v", cmds)
 	}
 }

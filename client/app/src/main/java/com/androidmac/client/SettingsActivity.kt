@@ -51,7 +51,7 @@ class SettingsActivity : AppCompatActivity() {
         }, "세로로 돌리면 맥의 확장 모니터도 세로가 됩니다. 연결 정보·투명도·연결 끊기는 화면 가장자리의 둥근 버튼으로 엽니다.")
 
         section("연결", Card(this).apply {
-            row(settingRow("자동 연결", "앱을 열면 마지막으로 연결한 맥을 찾는 즉시 연결합니다.",
+            row(settingRow("자동 연결", "앱을 열면 선택한 연결 방식으로 마지막 맥에 바로 연결합니다.",
                 toggle(settings.autoConnect) { settings.autoConnect = it }))
         })
 
