@@ -20,6 +20,10 @@ class ClientSettings(context: Context) {
     var fingerGestures: Boolean
         get() = prefs.getBoolean("fingerGestures", true)
         set(v) = prefs.edit().putBoolean("fingerGestures", v).apply()
+    /** How decoded frames are shown: "smooth" (paced to the capture cadence) or "latency" (as soon as decoded). */
+    var presentMode: String
+        get() = if (prefs.getString("presentMode", "smooth") == "latency") "latency" else "smooth"
+        set(v) = prefs.edit().putString("presentMode", if (v == "latency") "latency" else "smooth").apply()
     /** "auto", "landscape" or "portrait". */
     var orientation: String
         get() = prefs.getString("orientation", "auto") ?: "auto"

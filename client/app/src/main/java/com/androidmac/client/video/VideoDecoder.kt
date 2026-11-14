@@ -58,6 +58,15 @@ class VideoDecoder(
     private val ringInputNs = LongArray(RING)
     private val ringOutputNs = LongArray(RING)
     private val ringEstimateNs = LongArray(RING) // estimated present time, -1 unknown
+    // For FrameRecorder only (debug): arrival times (ns, CLOCK_MONOTONIC), id, size, keyframe.
+    private val ringFrameId = LongArray(RING)
+    private val ringFirstNs = LongArray(RING)
+    private val ringLastNs = LongArray(RING)
+    private val ringReadyNs = LongArray(RING)
+    private val ringBytes = IntArray(RING)
+    private val ringIdr = BooleanArray(RING)
+    /** Per-frame timing rows while [FrameRecorder.enabled]; drained by the session once a second. */
+    val frames = FrameRecorder()
     private var ringNext = 0
     private var lastShownNs = 0L
     private var lastShownCaptureUs = 0L
@@ -103,7 +112,8 @@ class VideoDecoder(
                         ringOutputNs[s] = now
                     }
                 }
-                if (render) c.releaseOutputBuffer(index, release(info.presentationTimeUs)) else c.releaseOutputBuffer(index, false)
+                val ts = if (render) release(info.presentationTimeUs) else DROP
+                if (ts != DROP) c.releaseOutputBuffer(index, ts) else c.releaseOutputBuffer(index, false)
             }.onFailure(onFailure)
         }
         override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) = Unit
@@ -127,6 +137,7 @@ class VideoDecoder(
             for (i in 0 until n) { tlPresent[i] = tl[i].expectedPresentationTimeNanos; tlDeadline[i] = tl[i].deadlineNanos }
             val now = System.nanoTime()
             aligner.setTimelines(tlPresent, tlDeadline, n, now)
+            pacer.setTimelines(tlPresent, tlDeadline, n, now)
             // Only while frames flow; a still screen should not wake this thread 120 times a second.
             if (now - lastOutputNs < VSYNC_IDLE_NS) choreographer?.postVsyncCallback(this) else vsyncRunning = false
         }
@@ -136,7 +147,14 @@ class VideoDecoder(
     /** Consecutive frames whose estimated present fell on the same vsync: the older one is not shown. */
     @Volatile var predictedOverlaps = 0L; private set
 
-    /** The releaseOutputBuffer timestamp for the frame with [pts], under [AlignControl.current]. */
+    // Capture-paced presentation (PresentPolicy.paced); the offset is followed every frame in every
+    // policy so a switch to pacing starts from a settled value.
+    private val pacer = PacedPresenter(periodNs)
+    private val offset = OffsetFollower()
+    /** Decisions per [PacedPresenter] outcome since this decoder started. */
+    val paceOutcomes get() = pacer.outcomes
+
+    /** The releaseOutputBuffer timestamp for the frame with [pts] under [AlignControl.current], or [DROP]. */
     private fun release(pts: Long): Long {
         val now = System.nanoTime()
         lastOutputNs = now
@@ -144,13 +162,29 @@ class VideoDecoder(
             val ch = choreographer ?: android.view.Choreographer.getInstance().also { choreographer = it }
             vsyncRunning = true; ch.postVsyncCallback(vsync)
         }
-        aligner.decide(now, AlignControl.current)
-        val est = aligner.estimatedPresentNs
-        if (est >= 0 && prevEstimateNs >= 0 && kotlin.math.abs(est - prevEstimateNs) * 2 < aligner.periodNs) predictedOverlaps++
-        prevEstimateNs = est
+        val policy = AlignControl.current
         val s = slot(pts)
+        val off = offset.follow(clockOffsetUs, now)
+        val ts: Long; val est: Long; var act = FrameRecorder.ACT_NONE
+        if (policy.paced && off != null && s >= 0) {
+            pacer.decide(now, (ringCaptureUs[s] - off) * 1000, policy.paceLatencyUs * 1000, policy.leadNs)
+            when (pacer.outcome) {
+                PacedPresenter.DROPPED -> { ts = DROP; est = -1; act = FrameRecorder.ACT_PACED_DROP }
+                else -> { ts = pacer.releaseNs; est = ts; if (pacer.outcome == PacedPresenter.LATE) act = FrameRecorder.ACT_LATE }
+            }
+        } else {
+            // Pacing needs the capture on the tablet clock; without the offset it behaves as immediate.
+            pacer.reset()
+            aligner.decide(now, if (policy.paced) PresentAligner.MODE_OFF else policy.align)
+            ts = aligner.releaseNs; est = aligner.estimatedPresentNs
+        }
+        if (est >= 0 && prevEstimateNs >= 0 && kotlin.math.abs(est - prevEstimateNs) * 2 < aligner.periodNs) predictedOverlaps++
+        if (ts != DROP) prevEstimateNs = est
         if (s >= 0) ringEstimateNs[s] = est
-        return aligner.releaseNs
+        if (s >= 0 && FrameRecorder.enabled) frames.record(ringFrameId[s], ringCaptureUs[s], ringFirstNs[s], ringLastNs[s],
+            ringReadyNs[s], ringQueuedNs[s], ringInputNs[s], ringOutputNs[s], if (ts == DROP) 0 else ts, ringBytes[s], ringIdr[s],
+            policy.code, act)
+        return ts
     }
 
     /** Render callbacks within a quarter period of the previous one (left out of [renderedFrames]). */
@@ -271,6 +305,9 @@ class VideoDecoder(
         val s = ringNext; ringNext = (s + 1) and RING_MASK
         ringPts[s] = lastPts; ringCaptureUs[s] = frame.captureTimeUs; ringQueuedNs[s] = entry.queuedNs
         ringInputNs[s] = 0; ringOutputNs[s] = 0; ringEstimateNs[s] = -1
+        // UptimeClock µs is CLOCK_MONOTONIC like System.nanoTime: ×1000 puts it on the same ns scale.
+        ringFrameId[s] = frame.frameId; ringFirstNs[s] = frame.firstUs * 1000; ringLastNs[s] = frame.lastUs * 1000
+        ringReadyNs[s] = frame.readyUs * 1000; ringBytes[s] = frame.data.size; ringIdr[s] = frame.frameType == 1
         feed()
     }
     private fun join(parts: List<ByteArray>) = ByteArrayOutputStream().apply { parts.forEach { write(it) } }.toByteArray()
@@ -291,7 +328,7 @@ class VideoDecoder(
     private fun restart(reason: String) {
         if (closed) return
         try {
-            releaseCodec(); needsIdr = true; csdSent = false; lastShownNs = 0; lastCallbackNs = 0; prevEstimateNs = -1; aligner.reset(); createCodec(); onRecovery(reason)
+            releaseCodec(); needsIdr = true; csdSent = false; lastShownNs = 0; lastCallbackNs = 0; prevEstimateNs = -1; aligner.reset(); pacer.reset(); createCodec(); onRecovery(reason)
         } catch (e: Exception) { onFailure(e) }
     }
     private fun releaseCodec() {
@@ -305,6 +342,8 @@ class VideoDecoder(
         const val RING = 64 // power of two; > frames that can be between queueing and display
         const val RING_MASK = RING - 1
         const val VSYNC_IDLE_NS = 100_000_000L
+        /** [release] result: release the buffer without rendering it. */
+        const val DROP = Long.MIN_VALUE
     }
     suspend fun stopAndWait() { stop(); stopped.await() }
     fun stop() {

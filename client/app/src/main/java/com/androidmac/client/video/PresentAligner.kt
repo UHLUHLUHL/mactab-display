@@ -89,26 +89,4 @@ class PresentAligner(private val fallbackPeriodNs: Long) {
         const val RELEASE_MARGIN_NS = 1_000_000L // release → queued to SurfaceFlinger
     }
 }
-
-/**
- * Alignment mode for every decoder in the process, set from a debug broadcast (DisplayActivity).
- * While [cycling], the session's 1 s heartbeat advances 0 → 1 → 2 every [CYCLE_SECONDS] ticks, right
- * after it has read the counters, so each stats window belongs to one mode.
- */
-object AlignControl {
-    /** The mode outside cycling. 0 until a mode is shown to help. */
-    @Volatile var fixed = PresentAligner.MODE_OFF
-    @Volatile var cycling = false
-    /** The mode decoders use now. */
-    @Volatile var current = PresentAligner.MODE_OFF; private set
-    const val CYCLE_SECONDS = 5
-    private var ticks = 0
-
-    /** Heartbeat thread, after the window was read: whether the mode changed for the next window. */
-    @Synchronized fun tick(): Boolean {
-        val before = current
-        if (!cycling) { current = fixed; ticks = 0 }
-        else if (++ticks >= CYCLE_SECONDS) { ticks = 0; current = (current + 1) % 3 }
-        return current != before
-    }
-}
+// The policy holder (AlignControl) and PresentPolicy are in PresentPolicy.kt.

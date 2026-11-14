@@ -41,6 +41,15 @@ class SettingsActivity : AppCompatActivity() {
                 toggle(settings.fingerGestures) { settings.fingerGestures = it }))
         })
 
+        section("화면 표시", Card(this).apply {
+            row(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL; setPadding(dp(14f), dp(14f), dp(14f), dp(14f))
+                addView(segmented(listOf("smooth" to "부드러움 우선", "latency" to "지연 우선"), settings.presentMode) {
+                    settings.presentMode = it
+                })
+            })
+        }, "부드러움 우선은 맥이 그린 간격 그대로 고르게 보여 줘서 끊김이 거의 없고, 화면이 약 6 ms 늦게 따라옵니다. 지연 우선은 받는 즉시 보여 줘서 더 빠르지만 프레임이 가끔 건너뜁니다.")
+
         section("화면 방향", Card(this).apply {
             row(LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL; setPadding(dp(14f), dp(14f), dp(14f), dp(14f))

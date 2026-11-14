@@ -16,6 +16,7 @@ import com.androidmac.client.protocol.Rect
 import com.androidmac.client.service.DisplaySession
 import com.androidmac.client.ui.*
 import com.androidmac.client.video.AlignControl
+import com.androidmac.client.video.PresentPolicy
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
@@ -276,8 +277,12 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
 /**
  * Debug builds only, process-wide (registered once from either activity, kept for the process's life):
  * `adb shell am broadcast -a com.androidmac.client.DEBUG_ALIGN -p com.androidmac.client --es mode cycle`
- * cycles the present-time alignment 0 → 1 → 2 every [AlignControl.CYCLE_SECONDS] s; `--es mode 0`
- * (or 1, 2) stops cycling and fixes that mode. The `perf` log line shows `align N cycle on|off`.
+ * cycles the present policy immediate → paced L 16.7 → 20.8 → 25.0 ms → immediate … every
+ * [AlignControl.CYCLE_SECONDS] s ([PresentPolicy.CYCLE]); `--es mode 0` (or the older alignment 1, 2)
+ * stops cycling and fixes that mode; `--es pace 20.8` stops cycling and fixes pacing with L in ms
+ * (`--es pace off` = immediate). The `perf` log line shows `align <0|1|2|paceL> cycle on|off`.
+ * `--es frames on` / `--es frames off` turns the per-frame timing log (tag `MacTabFrames`,
+ * [com.androidmac.client.video.FrameRecorder]) on or off.
  */
 object DebugAlign {
     private var registered = false
@@ -287,12 +292,28 @@ object DebugAlign {
         registered = true
         app.registerReceiver(object : android.content.BroadcastReceiver() {
             override fun onReceive(c: android.content.Context, i: android.content.Intent) {
+                i.getStringExtra("frames")?.let { f ->
+                    when (f) {
+                        "on" -> com.androidmac.client.video.FrameRecorder.enabled = true
+                        "off" -> com.androidmac.client.video.FrameRecorder.enabled = false
+                        else -> { android.util.Log.w("MacTab", "frame log: unknown value $f"); return }
+                    }
+                    android.util.Log.i("MacTab", "frame log: $f (tag MacTabFrames, once a second)")
+                    if (i.getStringExtra("mode") == null && i.getStringExtra("pace") == null) return
+                }
                 when (val m = i.getStringExtra("mode")) {
                     "cycle" -> AlignControl.cycling = true
-                    "0", "1", "2" -> { AlignControl.cycling = false; AlignControl.fixed = m.toInt() }
+                    "0", "1", "2" -> { AlignControl.cycling = false; AlignControl.fixed = PresentPolicy(align = m.toInt()) }
+                    null -> {
+                        val p = i.getStringExtra("pace")
+                        val ms = if (p == "off") 0.0 else p?.toDoubleOrNull()
+                        if (ms == null || ms < 0 || ms > 200) { android.util.Log.w("MacTab", "align control: unknown pace $p"); return }
+                        AlignControl.cycling = false
+                        AlignControl.fixed = if (ms == 0.0) PresentPolicy.IMMEDIATE else PresentPolicy.paced(kotlin.math.round(ms * 1000).toLong())
+                    }
                     else -> { android.util.Log.w("MacTab", "align control: unknown mode $m"); return }
                 }
-                android.util.Log.i("MacTab", "align control: mode ${i.getStringExtra("mode")} (applied at the next stats second)")
+                android.util.Log.i("MacTab", "align control: ${if (AlignControl.cycling) "cycle" else AlignControl.fixed.label} (applied at the next stats second)")
             }
         }, android.content.IntentFilter("com.androidmac.client.DEBUG_ALIGN"), android.content.Context.RECEIVER_EXPORTED)
     }

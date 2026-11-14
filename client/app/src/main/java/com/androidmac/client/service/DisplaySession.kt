@@ -92,6 +92,7 @@ class DisplaySession(private val context: Context, private val listener: Listene
         { ms, f -> scope.launch { delay(ms); f() } })
 
     private val fingerAllowed = com.androidmac.client.ClientSettings(context).fingerGestures
+    init { AlignControl.use(PresentPolicy.forSetting(com.androidmac.client.ClientSettings(context).presentMode)) }
     private var macName = ""
 
     /** [name] is the Mac's mDNS name, kept with its fingerprint when pairing. */
@@ -332,6 +333,8 @@ class DisplaySession(private val context: Context, private val listener: Listene
             val decode = d?.decodeLatency?.take()
             decode?.let { stats.put("decodeP50Us", it.p50).put("decodeP95Us", it.p95) }
             if (d != null) perf(d, stats, decode, arrival)
+            // Debug frame timing: off the video path (the decoder only stores rows), formatted here.
+            if (d != null) { if (FrameRecorder.enabled) d.frames.drain(offsetUs, uncertaintyUs) { Log.i("MacTabFrames", it) } else d.frames.skip() }
             sendControl(stats)
             alignSwitched = AlignControl.tick() // after the window was read, so a window has one mode
             val c = config
@@ -366,12 +369,13 @@ class DisplaySession(private val context: Context, private val listener: Listene
         val stutters = d.stutters; val newStutters = stutters - prevStutters; prevStutters = stutters
         // Counters since the previous second: callback overlaps, predicted overlaps, four interval bands,
         // then one per alignment branch (PresentAligner.BRANCH_NAMES).
-        val b = d.alignBranches
+        val b = d.alignBranches; val p = d.paceOutcomes
         val now = LongArray(PERF_COUNTERS) {
             when (it) {
                 0 -> d.overlappedFrames; 1 -> d.predictedOverlaps
                 2 -> d.interval8; 3 -> d.interval16; 4 -> d.interval33; 5 -> d.intervalLonger
-                else -> b.get(it - 6)
+                in 6 until 6 + PresentAligner.BRANCHES -> b.get(it - 6)
+                else -> p.get(it - 6 - PresentAligner.BRANCHES)
             }
         }
         val delta = LongArray(now.size) { now[it] - prevBands[it] }; now.copyInto(prevBands)
@@ -379,15 +383,21 @@ class DisplaySession(private val context: Context, private val listener: Listene
         fun pct(i: Int) = delta[i] * 100 / shownIntervals
         // The mode the whole window ran under; "switched" marks the first window after a change, which
         // still holds frames decided under the previous mode.
-        val mode = AlignControl.current
+        val policy = AlignControl.current; val mode = policy.label
         stats.put("overlappedFrames", delta[0]).put("predictedOverlaps", delta[1])
             .put("interval8Pct", pct(2)).put("interval16Pct", pct(3)).put("interval33Pct", pct(4)).put("intervalLongerPct", pct(5))
-            .put("alignMode", mode).put("alignCycling", AlignControl.cycling).put("alignSwitched", alignSwitched)
+            .put("alignMode", policy.align).put("paceLatencyUs", policy.paceLatencyUs).put("alignCycling", AlignControl.cycling).put("alignSwitched", alignSwitched)
         val branchText = StringBuilder()
         for (i in PresentAligner.BRANCH_NAMES.indices) {
             val name = PresentAligner.BRANCH_NAMES[i]
             stats.put("align" + name.replaceFirstChar { it.uppercase() }, delta[6 + i])
             branchText.append(if (i == 0) "" else "/").append(delta[6 + i])
+        }
+        val paceText = StringBuilder()
+        for (i in PacedPresenter.OUTCOME_NAMES.indices) {
+            val v = delta[6 + PresentAligner.BRANCHES + i]
+            stats.put("pace" + PacedPresenter.OUTCOME_NAMES[i].replaceFirstChar { it.uppercase() }, v)
+            paceText.append(if (i == 0) "" else "/").append(v)
         }
         wait?.let { stats.put("inputWaitP50Us", it.p50).put("inputWaitP95Us", it.p95) }
         codec?.let { stats.put("codecP50Us", it.p50).put("codecP95Us", it.p95).put("codecMaxUs", it.max) }
@@ -404,12 +414,13 @@ class DisplaySession(private val context: Context, private val listener: Listene
             "render~ ${ms(render)} cb ${ms(callback)} capture→shown~ ${ms(shown)} interval~ ${ms(interval)} max ${interval?.let { "%.1f".format(it.max / 1000.0) } ?: "-"} " +
             "stutters $newStutters overlapped ${delta[0]} predicted ${delta[1]} " +
             "branches off/natural/deferred/replaced/noVsync/noTimeline $branchText " +
+            "pace onTime/late/pacedDrop/noVsync $paceText " +
             "bands 8/16/33/longer ${pct(2)}/${pct(3)}/${pct(4)}/${pct(5)}% " +
             "frames $frames set ${d.lowLatencySet}")
     }
     private var alignSwitched = false
     private var prevDecodedForPerf = 0L
-    private companion object { const val PERF_COUNTERS = 6 + PresentAligner.BRANCHES }
+    private companion object { const val PERF_COUNTERS = 6 + PresentAligner.BRANCHES + PacedPresenter.OUTCOMES }
     private suspend fun startClock(address: InetAddress, s: SessionInfo) {
         // connect() on a DatagramSocket is network I/O; on the main thread StrictMode throws.
         val socket = withContext(Dispatchers.IO) { DatagramSocket().apply {

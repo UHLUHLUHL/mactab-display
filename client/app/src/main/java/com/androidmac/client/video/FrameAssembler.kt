@@ -2,8 +2,9 @@ package com.androidmac.client.video
 
 import java.io.ByteArrayOutputStream
 
-/** [readyUs] is when the assembler released the frame (tablet uptime clock). */
-data class EncodedFrame(val frameId: Long, val captureTimeUs: Long, val frameType: Int, val data: ByteArray, val readyUs: Long = 0)
+/** [readyUs] is when the assembler released the frame; [firstUs] / [lastUs] when its first / last new packet arrived (tablet uptime clock, µs). */
+data class EncodedFrame(val frameId: Long, val captureTimeUs: Long, val frameType: Int, val data: ByteArray, val readyUs: Long = 0,
+    val firstUs: Long = 0, val lastUs: Long = 0)
 
 /**
  * Only this layer decides reference loss; the decoder must never skip arbitrary P frames.
@@ -26,11 +27,12 @@ class FrameAssembler(
         val parts = arrayOfNulls<ByteArray>(header.packetCount)
         var received = 0
         var gapSince = -1L
+        var lastArrival = arrival
         fun complete() = received == parts.size
         fun frame(nowUs: Long): EncodedFrame {
             val out = ByteArrayOutputStream(parts.sumOf { it!!.size })
             parts.forEach { out.write(it!!) }
-            return EncodedFrame(header.frameId, header.captureTimeUs, header.frameType, out.toByteArray(), nowUs)
+            return EncodedFrame(header.frameId, header.captureTimeUs, header.frameType, out.toByteArray(), nowUs, arrival, lastArrival)
         }
     }
     private val frames = LinkedHashMap<Long, Assembly>()
@@ -70,7 +72,7 @@ class FrameAssembler(
         if (a.header.packetCount != p.packetCount || a.header.frameType != p.frameType ||
             a.header.captureTimeUs != p.captureTimeUs || a.header.lastSendOffsetUs != p.lastSendOffsetUs ||
             a.header.flags != p.flags || a.firstSeq != (p.packetSeq - p.packetIndex) and 0xffffffffL) { recover("inconsistent_frame"); return }
-        if (a.parts[p.packetIndex] == null) { a.parts[p.packetIndex] = p.payload; a.received++ }
+        if (a.parts[p.packetIndex] == null) { a.parts[p.packetIndex] = p.payload; a.received++; a.lastArrival = nowUs }
         poll(nowUs)
     }
 
