@@ -21,7 +21,12 @@ def main():
     parser.add_argument('--android-only', action='store_true')
     parser.add_argument('--test', action='store_true')
     parser.add_argument('--release', action='store_true')
+    parser.add_argument('--desktop-only', action='store_true', help='Build the isolated Mac/Windows app; leave the Galaxy Tab helper untouched')
+    parser.add_argument('--output-dir', type=Path)
     opt = parser.parse_args()
+    if opt.desktop_only:
+        build_desktop(opt)
+        return
     sdk = Path(os.environ.get('ANDROID_HOME', Path.home() / 'Library/Android/sdk'))
     java = os.environ.get('JAVA_HOME')
     if not java:
@@ -68,12 +73,45 @@ def main():
                 'CFBundleURLName': 'com.androidmac.mactab.inputshare',
                 'CFBundleURLSchemes': ['mactab-inputshare'],
             }],
-            'NSLocalNetworkUsageDescription': '승인한 Galaxy Tab에 키보드와 마우스 입력을 전달합니다.'
+            'NSBonjourServices': ['_mactab-input._tcp'],
+            'NSLocalNetworkUsageDescription': '승인한 Galaxy Tab 또는 Windows PC에 키보드와 마우스 입력을 전달합니다.'
         }, f)
     identity = os.environ.get('MACTAB_SIGN', 'MacTab Local')
     known = subprocess.run(['/usr/bin/security', 'find-certificate', '-c', identity], capture_output=True).returncode == 0
     run('/usr/bin/codesign', '--force', '--sign', identity if known else '-', app)
     print(f'Built independent app: {app}', flush=True)
+
+
+def build_desktop(opt):
+    configuration = 'release' if opt.release else 'debug'
+    scratch = BUILD / 'desktop-swift'
+    common = ['--package-path', ROOT / 'mac', '--scratch-path', scratch, '-c', configuration,
+              '-Xswiftc', '-DDESKTOP_INPUT_SHARE']
+    run('/usr/bin/swift', 'build', *common, '--product', 'MacTabInputShare')
+    binary_dir = Path(subprocess.check_output(['/usr/bin/swift', 'build', *map(str, common), '--show-bin-path'], text=True).strip())
+    if opt.test:
+        run('/usr/bin/swift', 'run', *common, 'InputShareCoreChecks')
+        run(binary_dir / 'MacTabInputShare', '--check-desktop')
+    out = opt.output_dir or BUILD / 'desktop'
+    app = out / 'Mac Windows Input Share.app'
+    macos = app / 'Contents/MacOS'
+    macos.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(binary_dir / 'MacTabInputShare', macos / 'MacTabInputShare')
+    with (app / 'Contents/Info.plist').open('wb') as f:
+        plistlib.dump({
+            'CFBundleName': 'Mac Windows Input Share',
+            'CFBundleDisplayName': 'Mac ↔ Windows 입력 공유',
+            'CFBundleIdentifier': 'com.androidmac.mactab.desktop-inputshare',
+            'CFBundleExecutable': 'MacTabInputShare', 'CFBundlePackageType': 'APPL',
+            'CFBundleVersion': '2', 'CFBundleShortVersionString': '0.2.0',
+            'LSMinimumSystemVersion': '14.0', 'LSUIElement': True,
+            'NSHighResolutionCapable': True, 'NSBonjourServices': ['_mactab-input._tcp'],
+            'NSLocalNetworkUsageDescription': 'Windows PC와 연결하여 키보드와 마우스를 공유합니다.'
+        }, f)
+    identity = os.environ.get('MACTAB_SIGN', 'MacTab Local')
+    known = subprocess.run(['/usr/bin/security', 'find-certificate', '-c', identity], capture_output=True).returncode == 0
+    run('/usr/bin/codesign', '--force', '--sign', identity if known else '-', app)
+    print(f'Built isolated desktop app: {app}', flush=True)
 
 
 if __name__ == '__main__': main()
