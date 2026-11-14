@@ -107,37 +107,65 @@ void MTPostMouse(int kind, double x, double y, int clicks) {
     CFRelease(e);
 }
 
+// Scroll deltas carried between events. A scroll event holds whole points (PointDelta is an integer
+// field: 3.4 reads back as 3), lines as fixed point (FixedPtDelta, a tenth of the points, as
+// CGEventCreateScrollWheelEvent2 sets it) and whole lines (DeltaAxis, which it sets to at least 1
+// for any movement). Posting each finger step as it came lost fractions of a point, and setting
+// FixedPtDelta to the points made apps that read lines scroll ten times too far, a line or more per
+// step, like a mouse wheel. Here the fractions carry over, so the points and lines an app adds up
+// match the fingers; a gesture or glide starts from zero.
+typedef struct { double px, py, lx, ly; } MTScrollCarry;
+static MTScrollCarry gFingerCarry, gGlideCarry;
+
+static CGEventRef MTScrollEvent(MTScrollCarry *c, double dx, double dy) {
+    c->px += dx; c->py += dy;
+    int32_t ix = (int32_t)c->px, iy = (int32_t)c->py; // toward zero; the rest carries
+    c->px -= ix; c->py -= iy;
+    c->lx += ix / 10.0; c->ly += iy / 10.0;
+    int64_t lx = (int64_t)c->lx, ly = (int64_t)c->ly;
+    c->lx -= lx; c->ly -= ly;
+    CGEventRef e = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitPixel, 2, iy, ix, 0);
+    if (!e) return NULL;
+    // The whole-line fields first: setting them clears the point and fixed point fields.
+    CGEventSetIntegerValueField(e, kCGScrollWheelEventDeltaAxis1, ly);
+    CGEventSetIntegerValueField(e, kCGScrollWheelEventDeltaAxis2, lx);
+    CGEventSetIntegerValueField(e, kCGScrollWheelEventIsContinuous, 1);
+    CGEventSetIntegerValueField(e, kCGScrollWheelEventPointDeltaAxis1, iy);
+    CGEventSetIntegerValueField(e, kCGScrollWheelEventPointDeltaAxis2, ix);
+    CGEventSetDoubleValueField(e, kCGScrollWheelEventFixedPtDeltaAxis1, iy / 10.0);
+    CGEventSetDoubleValueField(e, kCGScrollWheelEventFixedPtDeltaAxis2, ix / 10.0);
+    return e;
+}
+
+// Scroll events enter at the session tap, after the HID-level taps of mouse utilities. Posted at
+// kCGHIDEventTap, LinearMouse on the user's Mac took them for its mouse scheme ("3 lines,
+// reversed"): every event with movement reached apps as a non-continuous wheel tick of 3 lines
+// (24 points) the other way, whatever its deltas, so Chrome scrolled about five times too fast in
+// animated notches and no momentum arrived (seen with a listen-only tap, 2026-11-14). At the
+// session tap the same event arrives as posted.
+static const CGEventTapLocation MTScrollTap = kCGSessionEventTap;
+
 void MTPostScroll(double dx, double dy, int phase) {
     // Pixel units with a gesture phase, like a trackpad: apps scroll smoothly and the
     // scroll goes to the view under the pointer. Wheel 1 is vertical, 2 horizontal.
-    CGEventRef e = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitPixel, 2,
-                                                  (int32_t)lround(dy), (int32_t)lround(dx), 0);
+    if (phase == 1) gFingerCarry = (MTScrollCarry){0};
+    CGEventRef e = MTScrollEvent(&gFingerCarry, dx, dy);
     if (!e) return;
-    CGEventSetIntegerValueField(e, kCGScrollWheelEventIsContinuous, 1);
-    CGEventSetDoubleValueField(e, kCGScrollWheelEventPointDeltaAxis1, dy);
-    CGEventSetDoubleValueField(e, kCGScrollWheelEventPointDeltaAxis2, dx);
-    CGEventSetDoubleValueField(e, kCGScrollWheelEventFixedPtDeltaAxis1, dy);
-    CGEventSetDoubleValueField(e, kCGScrollWheelEventFixedPtDeltaAxis2, dx);
     // kCGScrollPhaseBegan 1, Changed 2, Ended 4.
     int64_t ph = phase == 1 ? kCGScrollPhaseBegan : phase == 3 ? kCGScrollPhaseEnded : kCGScrollPhaseChanged;
     CGEventSetIntegerValueField(e, kCGScrollWheelEventScrollPhase, ph);
-    CGEventPost(kCGHIDEventTap, e);
+    CGEventPost(MTScrollTap, e);
     CFRelease(e);
 }
 
 void MTPostScrollMomentum(double dx, double dy, int mphase) {
     // What a trackpad sends after the fingers lift: no scroll phase, a momentum phase
     // (kCGMomentumScrollPhaseBegin 1, Continue 2, End 3).
-    CGEventRef e = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitPixel, 2,
-                                                  (int32_t)lround(dy), (int32_t)lround(dx), 0);
+    if (mphase == 1) gGlideCarry = (MTScrollCarry){0};
+    CGEventRef e = MTScrollEvent(&gGlideCarry, dx, dy);
     if (!e) return;
-    CGEventSetIntegerValueField(e, kCGScrollWheelEventIsContinuous, 1);
-    CGEventSetDoubleValueField(e, kCGScrollWheelEventPointDeltaAxis1, dy);
-    CGEventSetDoubleValueField(e, kCGScrollWheelEventPointDeltaAxis2, dx);
-    CGEventSetDoubleValueField(e, kCGScrollWheelEventFixedPtDeltaAxis1, dy);
-    CGEventSetDoubleValueField(e, kCGScrollWheelEventFixedPtDeltaAxis2, dx);
     CGEventSetIntegerValueField(e, kCGScrollWheelEventMomentumPhase, mphase);
-    CGEventPost(kCGHIDEventTap, e);
+    CGEventPost(MTScrollTap, e);
     CFRelease(e);
 }
 

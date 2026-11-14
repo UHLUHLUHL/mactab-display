@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -232,7 +233,7 @@ func TestFingerDragScrollAndReset(t *testing.T) {
 	k.Touch(protov2.Touch{Action: protov2.TouchScroll, Phase: protov2.ScrollEnded, X: 0.5, Y: 0.5})
 	k.Touch(protov2.Touch{Action: protov2.TouchRightClick, X: 0.5, Y: 0.5})
 	want := []string{"move:200,50:c0", "ldown:200,50:c1", "ldrag:300,50:c1", "lup:300,50:c1",
-		"move:600,250:c0", "scroll:0,-12:ph1", "scroll:-12,0:ph2", "scroll:0,0:ph3",
+		"move:600,250:c0", "scroll:0,10:ph1", "scroll:10,0:ph2", "scroll:0,0:ph3",
 		"move:600,250:c0", "rdown:600,250:c1", "rup:600,250:c1"}
 	if !reflect.DeepEqual(rec.got, want) {
 		t.Errorf("got %v\nwant %v", rec.got, want)
@@ -270,7 +271,7 @@ func TestFingerScrollGlidesAndTouchStopsIt(t *testing.T) {
 	// Release at 2 heights of the area per second: 1000 points/s on this 500-point display.
 	k.Touch(protov2.Touch{Action: protov2.TouchScroll, Phase: protov2.ScrollEnded, X: 0.5, Y: 0.5, DY: 2})
 	got := rec.got
-	if len(got) < 10 || got[2] != "scroll:0,0:ph3" || got[3] != "momentum:0.0,-10.4:m1" ||
+	if len(got) < 10 || got[2] != "scroll:0,0:ph3" || got[3] != "momentum:0.0,10.4:m1" ||
 		got[len(got)-1] != "momentum:0.0,0.0:m3" {
 		t.Fatalf("glide %v", got)
 	}
@@ -292,7 +293,7 @@ func TestFingerScrollGlidesAndTouchStopsIt(t *testing.T) {
 	// The first step may or may not have gone out; the glide has ended and posts nothing more.
 	all := rec.snapshot()
 	got = all[n:]
-	if len(got) == 2 && got[0] == "momentum:0.0,-10.4:m1" {
+	if len(got) == 2 && got[0] == "momentum:0.0,10.4:m1" {
 		got = got[1:]
 	}
 	if !reflect.DeepEqual(got, []string{"momentum:0.0,0.0:m3"}) {
@@ -316,4 +317,36 @@ func TestFingerPinchAndSwipe(t *testing.T) {
 	if !reflect.DeepEqual(rec.got, want) {
 		t.Errorf("got %v\nwant %v", rec.got, want)
 	}
+}
+
+func TestFlickDuringGlideAddsItsSpeed(t *testing.T) {
+	k, rec, _ := touchSink()
+	k.glideEvery = time.Hour // the first step goes out at once, the rest wait
+	flick := func() {
+		k.Touch(protov2.Touch{Action: protov2.TouchScroll, Phase: protov2.ScrollMayBegin, X: 0.5, Y: 0.5})
+		k.Touch(protov2.Touch{Action: protov2.TouchScroll, Phase: protov2.ScrollBegan, X: 0.5, Y: 0.5})
+		k.Touch(protov2.Touch{Action: protov2.TouchScroll, Phase: protov2.ScrollEnded, X: 0.5, Y: 0.5, DY: 2})
+	}
+	seen := 0
+	firstStep := func() string { // the glide posts its first step on its own goroutine
+		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			got := rec.snapshot()
+			for i := len(got) - 1; i >= seen; i-- {
+				if strings.HasSuffix(got[i], ":m1") {
+					seen = i + 1
+					return got[i]
+				}
+			}
+		}
+		return ""
+	}
+	flick()
+	if s := firstStep(); s != "momentum:0.0,10.4:m1" {
+		t.Fatalf("first flick %q", s)
+	}
+	flick() // 1250 points/s of its own (boosted) plus the glide's 1250
+	if s := firstStep(); s != "momentum:0.0,20.8:m1" {
+		t.Fatalf("second flick %q", s)
+	}
+	k.TouchReset()
 }

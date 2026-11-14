@@ -95,17 +95,20 @@ type Sink struct {
 	clicks  clickCounter
 	now     func() time.Time
 
-	finger    bool // a finger holds the left button
-	fingerX   float64
-	fingerY   float64
-	fingerN   int  // click count of the finger press
-	scrolling bool // a finger scroll began and has not ended
+	finger      bool // a finger holds the left button
+	fingerX     float64
+	fingerY     float64
+	fingerN     int  // click count of the finger press
+	scrolling   bool // a finger scroll began and has not ended
+	scrollStats scrollTiming
+	pump        *scrollPump // re-times the scroll's steps while it lasts
 
 	magnifying    bool // a pinch began and has not ended
 	swiping       bool // a dock swipe began and has not ended
 	swipeAxis     int
 	swipeProgress float64
 	glide         *glide        // momentum still being posted
+	carry         flickCarry    // speed of the glide a touch stopped, for the next flick
 	glideEvery    time.Duration // momentum step interval; 0 posts all steps at once (tests)
 }
 

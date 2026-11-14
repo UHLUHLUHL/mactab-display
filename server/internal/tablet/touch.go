@@ -1,7 +1,10 @@
 package tablet
 
 import (
+	"log"
 	"math"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/luke/android-mac/server/internal/protov2"
@@ -66,26 +69,102 @@ func (k *Sink) scroll(t protov2.Touch, x, y float64, ok bool) {
 	if !k.scrolling {
 		return
 	}
-	// Normalised finger movement to points on the Mac display, a little faster than the fingers.
-	// Opposite to the fingers, like a mouse wheel: the user found content following the fingers
-	// confusing. Subtracting from zero keeps a still axis at +0.
-	dx := 0 - float64(t.DX)*k.mapper.Area.Width*k.mapper.Display.Width*scrollGain
-	dy := 0 - float64(t.DY)*k.mapper.Area.Height*k.mapper.Display.Height*scrollGain
+	// Normalised finger movement to points on the Mac display, one to one and in the fingers'
+	// direction: the content under them follows like a touch screen. (While a mouse utility still
+	// reversed these events the opposite sign did that; see MTScrollTap.)
+	dx := float64(t.DX) * k.mapper.Area.Width * k.mapper.Display.Width * scrollGain
+	dy := float64(t.DY) * k.mapper.Area.Height * k.mapper.Display.Height * scrollGain
 	if !finite(dx) || !finite(dy) {
 		dx, dy = 0, 0
 	}
+	k.scrollStats.step(t, k.now(), math.Hypot(dx, dy))
 	if t.Phase == protov2.ScrollEnded {
 		// DX/DY are the release velocity; the end itself moves nothing.
+		k.finishPump()
 		k.post.Scroll(0, 0, t.Phase)
 		k.scrolling = false
+		k.scrollStats.report(math.Hypot(dx, dy))
+		dx, dy = k.chainFlick(dx*flickBoost, dy*flickBoost)
+		var gx, gy float64
+		for _, s := range glideSteps(dx, dy) {
+			gx, gy = gx+s[0], gy+s[1]
+		}
+		log.Printf("scroll: glide %.0f pt/s for %.0f,%.0f pt", math.Hypot(dx, dy), gx, gy)
 		k.startGlide(dx, dy)
 		return
 	}
+	if t.Phase != protov2.ScrollEnded {
+		k.scrollStats.add(dx, dy)
+	}
+	if t.Phase == protov2.ScrollChanged && k.pump != nil {
+		k.pump.add(t.EventTimeUs, dx, dy)
+		return
+	}
 	k.post.Scroll(dx, dy, t.Phase)
+	if t.Phase == protov2.ScrollBegan && k.glideEvery > 0 { // tests post every step as it comes
+		k.pump = newScrollPump(t.EventTimeUs, func() int64 { return k.now().UnixMicro() }, k.glideEvery,
+			func(dx, dy float64) { k.post.Scroll(dx, dy, protov2.ScrollChanged) })
+	}
 }
 
-// scrollGain scales two finger scrolling and its momentum. The user found 1:1 a little slow.
-const scrollGain = 1.25
+// finishPump stops re-timing a finger scroll and posts what it still held.
+func (k *Sink) finishPump() {
+	if k.pump == nil {
+		return
+	}
+	if dx, dy := k.pump.finish(); dx != 0 || dy != 0 {
+		k.post.Scroll(dx, dy, protov2.ScrollChanged)
+	}
+	k.pump = nil
+}
+
+// scrollTiming logs, once per finger scroll, how evenly its steps came: their spacing on the
+// tablet's clock (when the fingers moved) and on arrival here, and their size. A step that arrives
+// late lands on the next frame of the app with another one, which shows as a jerk.
+type scrollTiming struct {
+	lastTab        int64
+	lastMac        time.Time
+	tab, mac, size []float64
+	dx, dy         float64 // the fingers' whole movement, points
+}
+
+func (s *scrollTiming) step(t protov2.Touch, now time.Time, size float64) {
+	if t.Phase == protov2.ScrollBegan {
+		s.tab, s.mac, s.size = s.tab[:0], s.mac[:0], s.size[:0]
+		s.dx, s.dy = 0, 0
+	} else if t.Phase == protov2.ScrollChanged && !s.lastMac.IsZero() {
+		s.tab = append(s.tab, float64(t.EventTimeUs-s.lastTab)/1000)
+		s.mac = append(s.mac, float64(now.Sub(s.lastMac).Microseconds())/1000)
+		s.size = append(s.size, size)
+	}
+	s.lastTab, s.lastMac = t.EventTimeUs, now
+}
+
+// add counts a step of the fingers in points.
+func (s *scrollTiming) add(dx, dy float64) { s.dx += dx; s.dy += dy }
+
+func (s *scrollTiming) report(releaseSpeed float64) {
+	if len(s.mac) < 5 {
+		return
+	}
+	q := func(v []float64) string {
+		w := slices.Clone(v)
+		slices.Sort(w)
+		at := func(p float64) float64 { return w[int(p*float64(len(w)-1))] }
+		return fmtQ(at(0.05), at(0.5), at(0.95), w[len(w)-1])
+	}
+	log.Printf("scroll: %d steps, tablet gap ms p5/p50/p95/max %s, arrival gap %s, step pt %s, dragged %.0f,%.0f pt, release %.0f pt/s",
+		len(s.mac), q(s.tab), q(s.mac), q(s.size), s.dx, s.dy, releaseSpeed)
+}
+
+func fmtQ(a, b, c, d float64) string {
+	return fmtF(a) + "/" + fmtF(b) + "/" + fmtF(c) + "/" + fmtF(d)
+}
+
+func fmtF(v float64) string { return strconv.FormatFloat(v, 'f', 1, 64) }
+
+// scrollGain scales two finger scrolling and its momentum: 1 keeps the content under the fingers.
+const scrollGain = 1.0
 
 // magnify posts a pinch step. Like scrolling it goes to the view under the pointer.
 func (k *Sink) magnify(t protov2.Touch, x, y float64, ok bool) {
@@ -142,14 +221,15 @@ func (k *Sink) swipe(t protov2.Touch) {
 	k.post.DockSwipe(k.swipeAxis, k.swipeProgress, d, 0, t.Phase)
 }
 
-// Momentum after a scroll, measured on this Mac's trackpad: steps of 1/60 s shrank by
-// about 5.7% each; here the same decay per 1/120 s.
+// Momentum after a scroll, as on an iPad: UIScrollView's normal deceleration keeps 0.998 of the
+// speed per millisecond, 0.998^(1000/120) = 0.9835 per 1/120 s step, so a release at v points/s
+// glides about v/2 points. (This Mac's trackpad stops sooner, 0.9711 per step: about v/3.5.)
 const (
 	glideStep     = time.Second / 120
-	glideDecay    = 0.9711 // per glideStep
+	glideDecay    = 0.9835 // per glideStep
 	glideMinSpeed = 150.0  // points/s at release below which nothing glides
 	glideMinStep  = 0.5    // points per step that ends the glide
-	glideMaxSteps = 360    // 3 s
+	glideMaxSteps = 480    // 4 s
 )
 
 // glideSteps returns the momentum steps in points after a release at (vx, vy) points/s.
@@ -167,7 +247,44 @@ func glideSteps(vx, vy float64) [][2]float64 {
 }
 
 // glide posts momentum steps until they run out or stop is closed.
-type glide struct{ stop, done chan struct{} }
+type glide struct {
+	stop, done chan struct{}
+	last       [2]float64 // the step posted last, points
+	finished   bool       // ran out rather than stopped
+}
+
+// Successive flicks speed up as on an iPad: a flick made while the content still glides the same
+// way adds the glide's speed at the touch to its own. The user found every flick going the same
+// distance unlike the iPad (2026-11-14).
+const (
+	// flickBoost scales the release speed a glide starts with. At 1 the glide began at the fingers'
+	// own speed and the user wanted a little more push at the start (2026-11-14).
+	flickBoost       = 1.25
+	flickChainWindow = time.Second // touch of the stopped glide to the next release
+	glideMaxSpeed    = 15000.0     // points/s
+)
+
+// chainFlick returns the release velocity (vx, vy) plus what a glide stopped by this scroll's
+// touch still had, when that was recent and in the same direction.
+func (k *Sink) chainFlick(vx, vy float64) (float64, float64) {
+	c := k.carry
+	k.carry = flickCarry{}
+	if c.at.IsZero() || k.now().Sub(c.at) > flickChainWindow || math.Hypot(vx, vy) < glideMinSpeed ||
+		vx*c.vx+vy*c.vy <= 0 {
+		return vx, vy
+	}
+	vx, vy = vx+c.vx, vy+c.vy
+	if s := math.Hypot(vx, vy); s > glideMaxSpeed {
+		vx, vy = vx*glideMaxSpeed/s, vy*glideMaxSpeed/s
+	}
+	return vx, vy
+}
+
+// flickCarry is the speed of a glide when a touch stopped it.
+type flickCarry struct {
+	vx, vy float64 // points/s
+	at     time.Time
+}
 
 func (k *Sink) startGlide(vx, vy float64) {
 	k.stopGlide()
@@ -198,7 +315,9 @@ func (k *Sink) startGlide(vx, vy float64) {
 				phase = 1
 			}
 			k.post.ScrollMomentum(s[0], s[1], phase)
+			g.last = s
 		}
+		g.finished = true
 		k.post.ScrollMomentum(0, 0, 3)
 	}
 	if k.glideEvery > 0 {
@@ -217,6 +336,10 @@ func (k *Sink) stopGlide() {
 		}
 		<-g.done
 		k.glide = nil
+		if !g.finished { // the glide's goroutine has ended: its fields are settled
+			step := glideStep.Seconds()
+			k.carry = flickCarry{vx: g.last[0] / step, vy: g.last[1] / step, at: k.now()}
+		}
 	}
 }
 
@@ -234,6 +357,7 @@ func (k *Sink) TouchReset() {
 	k.stopGlide()
 	k.releaseFinger()
 	if k.scrolling {
+		k.finishPump()
 		k.post.Scroll(0, 0, protov2.ScrollEnded)
 		k.scrolling = false
 	}
