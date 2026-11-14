@@ -425,16 +425,9 @@ class InputShareActivity : AppCompatActivity() {
     }
 
     private suspend fun confirmPairing(code: String): Boolean = suspendCancellableCoroutine { c ->
-        val shown = "${code.substring(0, 3)} ${code.substring(3)}"
         pairDialog = cardDialog("맥과 페어링", listOf(
             label("맥에 표시된 코드와 같은지 확인해 주세요.", 15f, Palette.MUTED),
-            label(shown, 44f, bold = true).apply {
-                gravity = Gravity.CENTER
-                letterSpacing = 0.12f
-                typeface = android.graphics.Typeface.MONOSPACE
-                setPadding(0, dp(18f), 0, dp(18f))
-                background = rounded(Palette.BG, dp(16f).toFloat())
-            },
+            pairingCode(code),
             label("같으면 양쪽에서 모두 승인합니다. 한 번 페어링하면 다음부터는 묻지 않습니다.", 13f, Palette.MUTED)
                 .apply { setLineSpacing(dp(2f).toFloat(), 1f) },
         ), listOf(

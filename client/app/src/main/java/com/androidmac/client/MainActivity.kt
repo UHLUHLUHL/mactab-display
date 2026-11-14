@@ -26,8 +26,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var manual: LinearLayout
     private lateinit var chevron: ImageView
     private lateinit var modeBar: LinearLayout
+    private lateinit var headline: TextView
     private lateinit var modeHint: TextView
-    private lateinit var manualConnectButton: TextView
+    private lateinit var stage: LinkStage
     private var renderedMode = "display"
     private var discoveryJob: Job? = null
     private lateinit var settings: ClientSettings
@@ -40,14 +41,14 @@ class MainActivity : AppCompatActivity() {
         "맥 화면을 확장하거나 펜 타블렛으로 사용합니다."
     }
 
-    private fun connectButtonLabel(mode: String) = if (mode == "inputshare") "인풋 쉐어" else "모니터 연결"
+    private fun headlineText(mode: String) = if (mode == "inputshare") "맥의 키보드와 마우스를\n탭에서도" else "탭을 맥의\n두 번째 화면으로"
 
     private fun applyModeSelection(mode: String) {
         renderedMode = mode
         settings.connectionMode = mode
+        headline.text = headlineText(mode)
         modeHint.text = modeHintText(mode)
-        manualConnectButton.text = connectButtonLabel(mode)
-        showMacs()
+        stage.mode = mode
     }
 
     private fun connect(hostname: String, p: Int) {
@@ -64,17 +65,25 @@ class MainActivity : AppCompatActivity() {
         settings = ClientSettings(this)
         window.statusBarColor = Palette.BG; window.navigationBarColor = Palette.BG
 
-        // Left: who we are. Right: where to connect.
+        // Left: what connecting will do, as a picture and a line. Right: how, and to which Mac.
+        renderedMode = settings.connectionMode
+        stage = LinkStage(this).apply { mode = renderedMode }
+        headline = label(headlineText(renderedMode), 32f, bold = true).apply { setLineSpacing(dp(4f).toFloat(), 1f); letterSpacing = -0.01f }
+        modeHint = label(modeHintText(renderedMode), 16f, Palette.MUTED).apply { setLineSpacing(dp(3f).toFloat(), 1f) }
         val intro = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL
-            addView(ImageView(context).apply {
-                setImageResource(R.mipmap.ic_launcher); background = rounded(Palette.SURFACE, dp(22f).toFloat()); clipToOutline = true
-            }, LinearLayout.LayoutParams(dp(80f), dp(80f)))
-            addView(label("MacTab", 44f, bold = true), LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(24f) })
-            addView(label("갤럭시 탭을 맥의 화면과\n펜 타블렛 · 입력 공유로", 19f, Palette.MUTED).apply { setLineSpacing(dp(4f).toFloat(), 1f) },
-                LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(8f) })
-            addView(label("연결 방식은 오른쪽에서 선택하고,\n화질·해상도는 맥의 메뉴 막대에서 정합니다.", 13f, Palette.MUTED).apply { alpha = 0.8f; setLineSpacing(dp(3f).toFloat(), 1f) },
-                LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(40f) })
+            orientation = LinearLayout.VERTICAL
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                addView(ImageView(context).apply {
+                    setImageResource(R.mipmap.ic_launcher); background = rounded(Palette.SURFACE, dp(11f).toFloat()); clipToOutline = true
+                }, LinearLayout.LayoutParams(dp(40f), dp(40f)))
+                addView(label("MacTab", 20f, bold = true), LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(12f) })
+            })
+            addView(stage, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(52f) })
+            addView(headline, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(40f) })
+            addView(modeHint, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(12f) })
+            addView(label("화질·해상도와 확장 모니터·펜 타블렛 전환은 맥의 메뉴 막대에서 정합니다.", 13f, Palette.FAINT)
+                .apply { setLineSpacing(dp(3f).toFloat(), 1f) }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(28f) })
         }
 
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -92,58 +101,46 @@ class MainActivity : AppCompatActivity() {
         port.imeOptions = EditorInfo.IME_ACTION_GO
 
         chevron = icon(R.drawable.ic_expand, Palette.MUTED)
-        renderedMode = settings.connectionMode
-        manualConnectButton = pillButton(connectButtonLabel(renderedMode)) { submit() }
         manual = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE
             setPadding(dp(18f), 0, dp(18f), dp(18f))
             addView(host, LinearLayout.LayoutParams(0, dp(48f), 1f))
             addView(port, LinearLayout.LayoutParams(dp(96f), dp(48f)).apply { marginStart = dp(10f) })
-            addView(manualConnectButton, LinearLayout.LayoutParams(-2, dp(44f)).apply { marginStart = dp(10f) })
+            addView(pillButton("연결") { submit() }, LinearLayout.LayoutParams(-2, dp(44f)).apply { marginStart = dp(10f) })
         }
         val manualCard = Card(this).apply {
             addView(LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(18f), 0, dp(14f), 0); minimumHeight = dp(56f)
                 background = pressable(rounded(Palette.SURFACE, 0f)); isClickable = true
-                addView(label("주소 직접 입력", 16f), LinearLayout.LayoutParams(0, -2, 1f))
+                addView(label("주소 직접 입력", 16f, Palette.MUTED), LinearLayout.LayoutParams(0, -2, 1f))
                 addView(chevron)
                 setOnClickListener { setManual(manual.visibility != View.VISIBLE) }
             })
             addView(manual)
         }
 
-        modeHint = label(modeHintText(renderedMode), 13f, Palette.MUTED).apply {
-            setPadding(dp(4f), dp(10f), dp(4f), 0)
-            setLineSpacing(dp(2f).toFloat(), 1f)
-        }
         modeBar = segmented(listOf("display" to "모니터 연결", "inputshare" to "인풋 쉐어"), renderedMode) { picked ->
             applyModeSelection(picked)
         }
-        val modeCard = Card(this).apply {
-            addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(14f), dp(14f), dp(14f), dp(14f))
-                addView(modeBar)
-                addView(modeHint)
-            })
-        }
-
+        fun heading(text: String) = label(text, 13f, Palette.MUTED, bold = true).apply { letterSpacing = 0.02f }
         val connectColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(label("연결 방식", 14f, Palette.MUTED, bold = true).apply { setPadding(dp(4f), 0, 0, dp(10f)) })
-            addView(modeCard)
-            addView(label("근처의 맥", 14f, Palette.MUTED, bold = true).apply { setPadding(dp(4f), dp(18f), 0, dp(10f)) })
+            addView(heading("연결 방식").apply { setPadding(dp(4f), 0, 0, dp(10f)) })
+            addView(modeBar)
+            addView(heading("근처의 맥").apply { setPadding(dp(4f), dp(28f), 0, dp(10f)) })
             addView(list)
-            addView(manualCard, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12f) })
+            addView(manualCard, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10f) })
             addView(status.apply { setPadding(dp(4f), dp(14f), 0, 0) })
         }
 
         val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.HORIZONTAL
             setPadding(dp(72f), dp(48f), dp(72f), dp(48f))
             addView(intro, LinearLayout.LayoutParams(0, -2, 1f))
-            addView(connectColumn, LinearLayout.LayoutParams(dp(480f), -2).apply { marginStart = dp(48f) })
+            // Down by the brand row (40) and its gap (52), less the heading above the mode bar (measured 28 dp on the
+            // tablet), so the mode bar's top edge meets the picture's.
+            addView(connectColumn, LinearLayout.LayoutParams(dp(460f), -2).apply { marginStart = dp(48f); topMargin = dp(64f) })
         }
         val root = FrameLayout(this).apply {
             setBackgroundColor(Palette.BG)
@@ -176,6 +173,7 @@ class MainActivity : AppCompatActivity() {
     /** One card per Mac found; a placeholder while none is. */
     private fun showMacs() {
         list.removeAllViews()
+        stage.found = found.isNotEmpty()
         if (found.isEmpty()) {
             list.addView(Card(this).apply {
                 addView(LinearLayout(context).apply {
@@ -198,28 +196,31 @@ class MainActivity : AppCompatActivity() {
             list.addView(Card(this).apply {
                 addView(LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(16f), dp(14f), dp(14f), dp(14f))
+                    setPadding(dp(16f), dp(16f), dp(16f), dp(16f))
                     background = pressable(rounded(Palette.SURFACE, 0f)); isClickable = true
                     setOnClickListener { connect(mac.host, mac.port) }
-                    addView(icon(R.drawable.ic_laptop, Palette.ACCENT).apply {
-                        val pad = dp(10f); setPadding(pad, pad, pad, pad)
-                        background = rounded(withAlpha(Palette.ACCENT, 36), dp(12f).toFloat())
-                        layoutParams = LinearLayout.LayoutParams(dp(44f), dp(44f))
+                    addView(icon(R.drawable.ic_laptop, Palette.TEXT).apply {
+                        val pad = dp(11f); setPadding(pad, pad, pad, pad)
+                        background = rounded(Palette.RAISED, dp(13f).toFloat())
+                        layoutParams = LinearLayout.LayoutParams(dp(46f), dp(46f))
                     })
                     addView(LinearLayout(context).apply {
                         orientation = LinearLayout.VERTICAL
                         addView(LinearLayout(context).apply {
                             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                             addView(label(mac.name, 17f, bold = true).apply {
-                                maxLines = 1; maxWidth = dp(190f); ellipsize = android.text.TextUtils.TruncateAt.END
+                                maxLines = 1; maxWidth = dp(200f); ellipsize = android.text.TextUtils.TruncateAt.END
                             })
-                            if (mac.name in paired) addView(label("페어링됨", 12f, Palette.GREEN, bold = true).apply {
-                                setPadding(dp(8f), dp(2f), dp(8f), dp(2f)); background = rounded(withAlpha(Palette.GREEN, 36), dp(10f).toFloat())
-                            }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8f) })
+                            // Green only says "this one is already trusted"; the word stays quiet.
+                            if (mac.name in paired) {
+                                addView(View(context).apply { background = rounded(Palette.GREEN, dp(3f).toFloat()) },
+                                    LinearLayout.LayoutParams(dp(6f), dp(6f)).apply { marginStart = dp(10f) })
+                                addView(label("페어링됨", 12f, Palette.MUTED), LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(5f) })
+                            }
                         })
-                        addView(label("${mac.host} · ${mac.port}", 13f, Palette.MUTED).apply { setPadding(0, dp(2f), 0, 0) })
+                        addView(label("${mac.host} · ${mac.port}", 13f, Palette.MUTED).tabular().apply { setPadding(0, dp(3f), 0, 0) })
                     }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(14f) })
-                    addView(pillButton(connectButtonLabel(renderedMode)) { connect(mac.host, mac.port) }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(12f) })
+                    addView(pillButton("연결") { connect(mac.host, mac.port) }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(12f) })
                 })
             }, LinearLayout.LayoutParams(-1, -2).apply { if (i > 0) topMargin = dp(10f) })
         }
@@ -228,11 +229,8 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         val savedMode = settings.connectionMode
-        if (savedMode != renderedMode) {
-            modeBar.findViewWithTag<View>(savedMode)?.performClick()
-        } else {
-            showMacs()
-        }
+        if (savedMode != renderedMode) modeBar.findViewWithTag<View>(savedMode)?.performClick()
+        showMacs()
         discoveryJob = lifecycleScope.launch {
             try {
                 NsdDiscovery(this@MainActivity).discover().collect { mac ->

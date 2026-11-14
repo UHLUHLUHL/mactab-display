@@ -8,7 +8,6 @@ import android.os.Bundle
 import android.view.*
 import android.widget.Button
 import android.widget.FrameLayout
-import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.doOnLayout
 import com.androidmac.client.protocol.DisplayConfig
@@ -26,7 +25,8 @@ import kotlin.math.roundToInt
 class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
     private lateinit var root: FrameLayout
     private lateinit var surface: SurfaceView
-    private lateinit var statusText: TextView
+    private lateinit var statusCard: StatusCard
+    private var live = false // a screen or the pen area is up: later notes are shown small, not as "connecting"
     private lateinit var floating: com.androidmac.client.ui.FloatingPanel
     private var stylusToOverlay = false
     private lateinit var pad: PadView
@@ -78,13 +78,13 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
         panelTick = View(this).apply { setBackgroundColor(Color.argb(1, 0, 0, 0)) }
         root.addView(panelTick, FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START))
         // Shown only until the screen is up and on failure; while video runs it would cover the Mac's menu bar.
-        statusText = label("연결 준비 중", 15f).apply {
-            gravity = Gravity.CENTER; setPadding(dp(22f), dp(12f), dp(22f), dp(12f))
-            background = rounded(Palette.SURFACE, dp(22f).toFloat(), Palette.LINE, maxOf(1, dp(1f)))
+        val macName = intent.getStringExtra("name")?.ifEmpty { null } ?: intent.getStringExtra("host") ?: "MacTab"
+        statusCard = StatusCard(this) { session?.close(); finish() }.apply {
+            setTitle(macName); show("연결 준비 중", StatusCard.Mode.PROGRESS)
         }
-        root.addView(statusText, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        root.addView(statusCard, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         floating = com.androidmac.client.ui.FloatingPanel(this, settings) { session?.close(); finish() }.apply {
-            setTitle(intent.getStringExtra("name")?.ifEmpty { null } ?: intent.getStringExtra("host") ?: "MacTab")
+            setTitle(macName)
         }
         root.addView(floating, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
@@ -122,9 +122,10 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
     private var layoutDeferred = false
     override fun info(info: com.androidmac.client.ui.LinkInfo) = floating.update(info)
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        // A pen touching down on the floating control operates it for that whole gesture instead of the Mac.
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) stylusToOverlay = isStylus(event) &&
-            IntArray(2).also { floating.getLocationInWindow(it) }.let { floating.hits(event.x - it[0], event.y - it[1]) }
+        // A pen touching down on the floating control, or on the status card's button, operates it for that whole
+        // gesture instead of the Mac.
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) stylusToOverlay = isStylus(event) && (statusCard.hits(event.x, event.y) ||
+            IntArray(2).also { floating.getLocationInWindow(it) }.let { floating.hits(event.x - it[0], event.y - it[1]) })
         if (stylusToOverlay) return super.dispatchTouchEvent(event)
         if (session?.pen?.enabled == true && isStylus(event)) { routeStylus(event, true); return true }
         return super.dispatchTouchEvent(event)
@@ -196,32 +197,30 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
     }
     override fun status(text: String) {
         if (failure) return
-        statusText.text = text
         floating.setMessage(text)
-        if (text == "화면 연결됨") statusText.visibility = View.GONE
+        if (text == "화면 연결됨" || text.startsWith("펜 타블렛")) live = true
+        // Over running video the card stays away (it would cover the Mac's menu bar); the panel has the note.
+        if (text == "화면 연결됨") statusCard.visibility = View.GONE
+        else if (!live || statusCard.visibility == View.VISIBLE) statusCard.show(text, if (live) StatusCard.Mode.HINT else StatusCard.Mode.PROGRESS)
     }
     override fun reconnect(why: String) {
         setPanelTick(false)
         if (isFinishing) return
-        statusText.text = why; statusText.visibility = View.VISIBLE
+        live = false; statusCard.show(why, StatusCard.Mode.PROGRESS)
         // The old session's sockets close first; the Mac waits for it before serving the new one.
         root.postDelayed({ if (!isFinishing && !failure) { session = null; started = false; startSession() } }, 300)
     }
     override fun failed(message: String) {
         setPanelTick(false)
-        failure = true; statusText.text = "연결 종료 · $message"; statusText.visibility = View.VISIBLE
+        failure = true; statusCard.show("연결 종료 · $message", StatusCard.Mode.FAILED)
         floating.setMessage("연결 종료 · $message", failed = true)
         pairDialog?.dismiss()
     }
     private var pairDialog: androidx.appcompat.app.AlertDialog? = null
     override suspend fun confirmPairing(code: String): Boolean = suspendCancellableCoroutine { c ->
-        val shown = "${code.substring(0, 3)} ${code.substring(3)}"
         pairDialog = cardDialog("맥과 페어링", listOf(
             label("맥에 표시된 코드와 같은지 확인해 주세요.", 15f, Palette.MUTED),
-            label(shown, 44f, bold = true).apply {
-                gravity = Gravity.CENTER; letterSpacing = 0.12f; typeface = android.graphics.Typeface.MONOSPACE
-                setPadding(0, dp(18f), 0, dp(18f)); background = rounded(Palette.BG, dp(16f).toFloat())
-            },
+            pairingCode(code),
             label("같으면 양쪽에서 모두 승인합니다. 한 번 페어링하면 다음부터는 묻지 않습니다.", 13f, Palette.MUTED)
                 .apply { setLineSpacing(dp(2f).toFloat(), 1f) },
         ), listOf(
@@ -258,9 +257,9 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
 
     private inner class PadView : View(this@DisplayActivity) {
         var area: Rect? = null
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(59, 72, 93); strokeWidth = 2f; style = Paint.Style.STROKE }
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(70, 70, 74); strokeWidth = 2f; style = Paint.Style.STROKE }
         override fun onDraw(canvas: Canvas) {
-            area?.let { canvas.drawColor(Color.rgb(10, 13, 19)); canvas.drawRect(it.x + 1, it.y + 1, it.x + it.width - 1, it.y + it.height - 1, paint) }
+            area?.let { canvas.drawColor(Color.rgb(8, 8, 9)); canvas.drawRect(it.x + 1, it.y + 1, it.x + it.width - 1, it.y + it.height - 1, paint) }
         }
         @SuppressLint("ClickableViewAccessibility")
         override fun onTouchEvent(event: MotionEvent): Boolean {

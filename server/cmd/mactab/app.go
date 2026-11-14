@@ -140,11 +140,10 @@ func (d appDisplay) Close() {
 func (a *app) approve(h session.Hello, remote net.Addr, code string) bool {
 	host, _, _ := net.SplitHostPort(remote.String())
 	if code == "" {
-		return menubar.Approve("태블릿 연결 요청", fmt.Sprintf("%s (%s)에서 연결하려고 합니다.", h.Device, host), 60)
+		return menubar.Approve("태블릿 연결 요청", fmt.Sprintf("%s (%s)에서 연결하려고 합니다.", h.Device, host), "", 60)
 	}
-	return menubar.Approve("태블릿 페어링 요청", fmt.Sprintf(
-		"%s (%s)\n\n코드: %s %s\n\n태블릿 화면에 같은 코드가 보이면 승인하세요. 한 번 페어링한 태블릿은 다음부터 묻지 않고 연결합니다.",
-		h.Device, host, code[:3], code[3:]), 60)
+	return menubar.Approve(h.Device+"와 페어링", fmt.Sprintf(
+		"태블릿 화면에 같은 코드가 보이면 승인하세요. 한 번 페어링한 태블릿은 다음부터 묻지 않고 연결합니다.\n\n%s", host), code, 60)
 }
 
 func (a *app) inputShare(ctx context.Context, h session.Hello, _ net.Addr, command string) session.InputShareReply {
@@ -231,7 +230,7 @@ func (a *app) action(action, value string) {
 			svc.pairs.Remove(value)
 		}
 	case "unpairAll":
-		if svc != nil && menubar.Approve("모든 태블릿의 페어링을 해제할까요?", "다음 연결부터 태블릿과 Mac에 코드를 다시 확인해야 합니다.", 60) {
+		if svc != nil && menubar.Approve("모든 태블릿의 페어링을 해제할까요?", "다음 연결부터 태블릿과 Mac에 코드를 다시 확인해야 합니다.", "", 60) {
 			svc.pairs.Remove("")
 		}
 	case "open":
@@ -313,6 +312,11 @@ func ifRemoteLabel(remote bool, label string) string {
 	return base
 }
 
+// status is the menu's header card.
+func status(title, detail, tone, symbol string) menubar.Item {
+	return menubar.Item{Kind: "status", Title: title, Detail: detail, Tone: tone, Symbol: symbol}
+}
+
 // refresh rebuilds the menu from the current state.
 func (a *app) refresh() {
 	var inShareSt inputShareStatus
@@ -326,44 +330,49 @@ func (a *app) refresh() {
 	var items []menubar.Item
 	add := func(it ...menubar.Item) { items = append(items, it...) }
 	sep := menubar.Item{Separator: true}
+	warn := func(title, action, value string) {
+		add(menubar.Item{Title: "⚠︎ " + title, Action: action, Value: value})
+	}
 
 	icon := menubar.IconIdle
 	switch {
 	case a.startErr != "":
-		add(menubar.Item{Title: "시작하지 못함: " + a.startErr, Disabled: true})
+		add(status("시작하지 못함", a.startErr, "warn", "exclamationmark.triangle.fill"))
 		icon = menubar.IconAttention
 	case a.device != "":
-		line := "연결됨: " + a.device
-		if a.stream != "" {
-			line += " · " + a.stream
-		} else if s.Mode == "tablet" {
-			line += " · 펜 타블렛"
+		detail := a.stream
+		if detail == "" {
+			detail = "연결됨"
+			if s.Mode == "tablet" {
+				detail = "펜 타블렛"
+			}
 		}
-		add(menubar.Item{Title: line, Disabled: true})
+		add(status(a.device, detail, "ok", "checkmark"))
 		icon = menubar.IconConnected
 	case inShareAvail && inShareSt.Enabled && inShareSt.Ready:
-		line := "연결됨 · 입력 공유"
+		title := inShareSt.DeviceLabel
+		if title == "" {
+			title = "입력 공유"
+		}
+		detail := "입력 공유 연결됨"
 		if inShareSt.Remote {
-			line = "갤럭시탭 조작 중 · 입력 공유"
+			detail = "입력 공유 · 갤럭시탭 조작 중"
 		}
-		if inShareSt.DeviceLabel != "" {
-			line += " (" + inShareSt.DeviceLabel + ")"
-		}
-		add(menubar.Item{Title: line, Disabled: true})
+		add(status(title, detail, "ok", "keyboard"))
 		icon = menubar.IconConnected
 	default:
-		add(menubar.Item{Title: "대기 중 · 태블릿 앱에서 이 Mac을 고르세요", Disabled: true})
+		add(status("대기 중", "태블릿 앱에서 이 Mac을 고르세요", "", "dot.radiowaves.left.and.right"))
 	}
 	if !a.screenOK && s.Mode == "extend" {
-		add(menubar.Item{Title: "⚠︎ 화면 기록 권한 필요 · 설정 열기…", Action: "open", Value: screenRecordingURL})
+		warn("화면 기록 권한 필요 · 설정 열기…", "open", screenRecordingURL)
 		icon = menubar.IconAttention
 	}
 	if !a.accessOK {
-		add(menubar.Item{Title: "⚠︎ 손쉬운 사용 권한 필요(펜·터치 입력) · 설정 열기…", Action: "open", Value: accessibilityURL})
+		warn("손쉬운 사용 권한 필요(펜·터치 입력) · 설정 열기…", "open", accessibilityURL)
 		icon = menubar.IconAttention
 	}
 	if inShareAvail && inShareSt.Enabled && inShareSt.State == "need_permission" {
-		add(menubar.Item{Title: "⚠︎ 입력 공유 권한 필요 · 설정 열기…", Action: "inshare_show"})
+		warn("입력 공유 권한 필요 · 설정 열기…", "inshare_show", "")
 		icon = menubar.IconAttention
 	}
 	if !a.screenOK || !a.accessOK {
@@ -371,10 +380,42 @@ func (a *app) refresh() {
 	}
 	add(sep)
 
-	add(menubar.Item{Title: "모드", Sub: []menubar.Item{
-		check("확장 모니터", "mode", "extend", s.Mode == "extend"),
-		check("펜 타블렛(주 모니터에 그리기)", "mode", "tablet", s.Mode == "tablet"),
+	// Each setting shows its current value at the right, so the menu reads without opening the submenus.
+	add(menubar.Item{Kind: "header", Title: "화면"})
+	add(menubar.Item{Title: "모드", Detail: map[string]string{"extend": "확장 모니터", "tablet": "펜 타블렛"}[s.Mode], Sub: []menubar.Item{
+			check("확장 모니터", "mode", "extend", s.Mode == "extend"),
+			check("펜 타블렛(주 모니터에 그리기)", "mode", "tablet", s.Mode == "tablet"),
+		}})
+	sizes := []menubar.Item{check("태블릿 원본(최대)", "size", "0", s.MaxWidth == 0)}
+	for _, w := range []int{2560, 2220, 1920, 1600, 1480} {
+		sizes = append(sizes, check(fmt.Sprintf("최대 너비 %d", w), "size", strconv.Itoa(w), s.MaxWidth == w))
+	}
+	sizeNow := "태블릿 원본"
+	if s.MaxWidth != 0 {
+		sizeNow = fmt.Sprintf("너비 %d", s.MaxWidth)
+	}
+	add(menubar.Item{Title: "전송 해상도", Detail: sizeNow, Sub: sizes})
+	add(menubar.Item{Title: "프레임률", Detail: fmt.Sprintf("%dfps", s.FPS), Sub: []menubar.Item{
+		check("120fps", "fps", "120", s.FPS == 120),
+		check("60fps", "fps", "60", s.FPS == 60),
 	}})
+	add(menubar.Item{Title: "화질", Detail: map[string]string{"standard": "표준", "high": "높음"}[s.Quality], Sub: []menubar.Item{
+			check("표준 · 전력 적게", "quality", "standard", s.Quality == "standard"),
+			check("높음 · 비트레이트 2배(5GHz Wi‑Fi에서)", "quality", "high", s.Quality == "high"),
+		}})
+	add(menubar.Item{Title: "코덱", Detail: map[string]string{"auto": "자동", "hevc": "HEVC", "h264": "H.264"}[s.Codec], Sub: []menubar.Item{
+			check("자동(HEVC 우선)", "codec", "auto", s.Codec == "auto"),
+			check("HEVC", "codec", "hevc", s.Codec == "hevc"),
+			check("H.264", "codec", "h264", s.Codec == "h264"),
+		}})
+	add(menubar.Item{Title: "연결이 약할 때", Detail: map[string]string{"motion": "120fps 유지", "clarity": "해상도 유지", "off": "조정 안 함"}[s.Adapt], Sub: []menubar.Item{
+			check("120fps 유지 · 해상도 낮춤", "adapt", "motion", s.Adapt == "motion"),
+			check("해상도 유지 · 60fps로 낮춤", "adapt", "clarity", s.Adapt == "clarity"),
+			check("조정하지 않음", "adapt", "off", s.Adapt == "off"),
+		}})
+	add(check("영상에 Mac 커서 표시", "cursor", "", s.ShowCursor), sep)
+
+	add(menubar.Item{Kind: "header", Title: "연결"})
 	if inShareAvail {
 		var sub []menubar.Item
 		if inShareSt.Enabled {
@@ -391,55 +432,33 @@ func (a *app) refresh() {
 			sub = append(sub, menubar.Item{Title: "입력 공유 시작", Action: "inshare_start"})
 		}
 		sub = append(sub, menubar.Item{Title: "입력 공유 설정…", Action: "inshare_show"})
-		title := "입력 공유"
+		now := "꺼짐"
 		if inShareSt.Enabled && inShareSt.Ready {
-			title = "입력 공유 (연결됨)"
+			now = "연결됨"
 		} else if inShareSt.Enabled {
-			title = "입력 공유 (연결 중)"
+			now = "연결 중"
 		}
-		add(menubar.Item{Title: title, Sub: sub, Checked: inShareSt.Enabled && inShareSt.Ready})
+		add(menubar.Item{Title: "입력 공유", Detail: now, Sub: sub})
 	}
-	sizes := []menubar.Item{check("태블릿 원본(최대)", "size", "0", s.MaxWidth == 0)}
-	for _, w := range []int{2560, 2220, 1920, 1600, 1480} {
-		sizes = append(sizes, check(fmt.Sprintf("최대 너비 %d", w), "size", strconv.Itoa(w), s.MaxWidth == w))
-	}
-	add(menubar.Item{Title: "전송 해상도", Sub: sizes})
-	add(menubar.Item{Title: "프레임률", Sub: []menubar.Item{
-		check("120fps", "fps", "120", s.FPS == 120),
-		check("60fps", "fps", "60", s.FPS == 60),
-	}})
-	add(menubar.Item{Title: "연결이 약할 때", Sub: []menubar.Item{
-		check("120fps 유지 · 해상도 낮춤", "adapt", "motion", s.Adapt == "motion"),
-		check("해상도 유지 · 60fps로 낮춤", "adapt", "clarity", s.Adapt == "clarity"),
-		check("조정하지 않음", "adapt", "off", s.Adapt == "off"),
-	}})
-	add(menubar.Item{Title: "코덱", Sub: []menubar.Item{
-		check("자동(HEVC 우선)", "codec", "auto", s.Codec == "auto"),
-		check("HEVC", "codec", "hevc", s.Codec == "hevc"),
-		check("H.264", "codec", "h264", s.Codec == "h264"),
-	}})
-	add(menubar.Item{Title: "화질(비트레이트)", Sub: []menubar.Item{
-		check("표준 · 전력 적게", "quality", "standard", s.Quality == "standard"),
-		check("높음 · 2배(5GHz Wi‑Fi에서)", "quality", "high", s.Quality == "high"),
-	}})
-	add(check("영상에 Mac 커서 표시", "cursor", "", s.ShowCursor))
-	add(sep)
-
 	var tabs []menubar.Item
 	if a.svc != nil {
 		for _, d := range a.svc.pairs.List() {
-			tabs = append(tabs, menubar.Item{Title: d.Name + " · 최근 " + d.LastSeen.Format("1/2 15:04"), Sub: []menubar.Item{
+			tabs = append(tabs, menubar.Item{Title: d.Name, Detail: "최근 " + d.LastSeen.Format("1/2 15:04"), Sub: []menubar.Item{
 				{Title: "페어링 해제", Action: "unpair", Value: d.Fingerprint},
 			}})
 		}
 	}
-	if len(tabs) == 0 {
+	paired := "없음"
+	if n := len(tabs); n == 0 {
 		tabs = append(tabs, menubar.Item{Title: "없음", Disabled: true})
 	} else {
+		paired = fmt.Sprintf("%d대", n)
 		tabs = append(tabs, sep, menubar.Item{Title: "모두 페어링 해제…", Action: "unpairAll"})
 	}
-	add(menubar.Item{Title: "페어링된 태블릿", Sub: tabs})
+	add(menubar.Item{Title: "페어링된 태블릿", Detail: paired, Sub: tabs})
 	add(menubar.Item{Title: "연결 끊기", Action: "disconnect", Disabled: a.device == ""})
+	add(sep)
+
 	add(check("로그인 시 자동 실행", "login", "", menubar.LoginItem()))
 	add(menubar.Item{Title: "로그 폴더 열기", Action: "logs"})
 	add(sep, menubar.Item{Title: "MacTab 종료", Action: "quit"})

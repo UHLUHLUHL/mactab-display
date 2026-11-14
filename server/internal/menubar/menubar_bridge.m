@@ -108,10 +108,81 @@ static void applyIcon(void) {
     gItem.button.image = img;
 }
 
+static NSColor *toneColor(NSString *tone) {
+    if ([tone isEqual:@"ok"]) return NSColor.systemGreenColor;
+    if ([tone isEqual:@"warn"]) return NSColor.systemOrangeColor;
+    return [NSColor.labelColor colorWithAlphaComponent:0.6];
+}
+
+// The menu's header: a round badge in the state's colour, the state in bold and one line under it.
+// Everything is drawn in drawRect so the system colours follow the menu's light or dark appearance.
+@interface MBStatusView : NSView
+@property(nonatomic, copy) NSString *title, *detail, *tone, *symbol;
+@end
+@implementation MBStatusView
+static const CGFloat kStatusPad = 14, kStatusBadge = 30, kStatusGap = 10, kStatusHeight = 52;
++ (NSFont *)titleFont { return [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold]; }
++ (NSFont *)detailFont { return [NSFont systemFontOfSize:11]; }
+- (instancetype)initWithInfo:(NSDictionary *)d {
+    NSString *title = d[@"title"] ?: @"", *detail = d[@"detail"] ?: @"";
+    CGFloat text = MAX([title sizeWithAttributes:@{NSFontAttributeName: MBStatusView.titleFont}].width,
+                       [detail sizeWithAttributes:@{NSFontAttributeName: MBStatusView.detailFont}].width);
+    CGFloat w = MAX(250.0, ceil(kStatusPad + kStatusBadge + kStatusGap + text + kStatusPad));
+    if ((self = [super initWithFrame:NSMakeRect(0, 0, w, kStatusHeight)])) {
+        _title = title; _detail = detail; _tone = d[@"tone"] ?: @""; _symbol = d[@"symbol"] ?: @"";
+        self.autoresizingMask = NSViewWidthSizable;
+    }
+    return self;
+}
+- (void)drawRect:(NSRect)dirty {
+    NSColor *tone = toneColor(_tone);
+    BOOL idle = !_tone.length;
+    NSRect badge = NSMakeRect(kStatusPad, (kStatusHeight - kStatusBadge) / 2, kStatusBadge, kStatusBadge);
+    [(idle ? [NSColor.labelColor colorWithAlphaComponent:0.08] : [tone colorWithAlphaComponent:0.18]) setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:badge] fill];
+    NSImageSymbolConfiguration *cfg = [[NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightMedium]
+        configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[tone]]];
+    NSImage *im = [[NSImage imageWithSystemSymbolName:_symbol accessibilityDescription:nil] imageWithSymbolConfiguration:cfg];
+    if (im) {
+        NSSize s = im.size;
+        [im drawInRect:NSMakeRect(NSMidX(badge) - s.width / 2, NSMidY(badge) - s.height / 2, s.width, s.height)];
+    }
+    CGFloat x = NSMaxX(badge) + kStatusGap;
+    NSDictionary *ta = @{NSFontAttributeName: MBStatusView.titleFont, NSForegroundColorAttributeName: NSColor.labelColor};
+    NSDictionary *da = @{NSFontAttributeName: MBStatusView.detailFont, NSForegroundColorAttributeName: NSColor.secondaryLabelColor};
+    if (_detail.length) {
+        [_title drawAtPoint:NSMakePoint(x, kStatusHeight / 2 + 1) withAttributes:ta];
+        [_detail drawAtPoint:NSMakePoint(x, kStatusHeight / 2 - 15) withAttributes:da];
+    } else {
+        [_title drawAtPoint:NSMakePoint(x, (kStatusHeight - [_title sizeWithAttributes:ta].height) / 2) withAttributes:ta];
+    }
+}
+@end
+
 static void fill(NSMenu *menu, NSArray *items) {
+    // Current values sit in one right-aligned column: a tab stop past the widest title and value.
+    NSFont *font = [NSFont menuFontOfSize:0];
+    NSDictionary *fa = @{NSFontAttributeName: font};
+    CGFloat tab = 0;
+    for (NSDictionary *d in items) {
+        NSString *detail = d[@"detail"];
+        if (![d[@"kind"] length] && detail.length)
+            tab = MAX(tab, ceil([d[@"title"] ?: @"" sizeWithAttributes:fa].width + 28.0 + [detail sizeWithAttributes:fa].width));
+    }
+    NSMutableParagraphStyle *para = [NSMutableParagraphStyle new];
+    para.tabStops = @[[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentRight location:tab options:@{}]];
+
     for (NSDictionary *d in items) {
         if ([d[@"separator"] boolValue]) { [menu addItem:[NSMenuItem separatorItem]]; continue; }
-        NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:d[@"title"] ?: @"" action:nil keyEquivalent:@""];
+        NSString *kind = d[@"kind"], *title = d[@"title"] ?: @"";
+        if ([kind isEqual:@"status"]) {
+            NSMenuItem *si = [NSMenuItem new];
+            si.view = [[MBStatusView alloc] initWithInfo:d];
+            [menu addItem:si];
+            continue;
+        }
+        if ([kind isEqual:@"header"]) { [menu addItem:[NSMenuItem sectionHeaderWithTitle:title]]; continue; }
+        NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
         NSArray *sub = d[@"sub"];
         if ([sub isKindOfClass:[NSArray class]] && sub.count) {
             NSMenu *sm = [[NSMenu alloc] initWithTitle:mi.title];
@@ -125,6 +196,15 @@ static void fill(NSMenu *menu, NSArray *items) {
         }
         mi.enabled = ![d[@"disabled"] boolValue];
         mi.state = [d[@"checked"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+        NSString *detail = d[@"detail"];
+        if (detail.length) {
+            NSMutableAttributedString *s = [[NSMutableAttributedString alloc]
+                initWithString:[NSString stringWithFormat:@"%@\t%@", title, detail]
+                    attributes:@{NSFontAttributeName: font, NSParagraphStyleAttributeName: para}];
+            [s addAttribute:NSForegroundColorAttributeName value:NSColor.secondaryLabelColor
+                      range:NSMakeRange(title.length + 1, detail.length)];
+            mi.attributedTitle = s;
+        }
         [menu addItem:mi];
     }
 }
@@ -162,13 +242,33 @@ void MBSetIcon(int state) {
     dispatch_async(dispatch_get_main_queue(), ^{ gIcon = state; if (gItem) applyIcon(); });
 }
 
-int MBApprove(const char *title, const char *message, int timeoutSec) {
+// The pairing digits, large and evenly spaced on a quiet plate, for the alert's accessory view.
+static NSView *codeView(NSString *code) {
+    NSString *shown = code.length == 6 ? [NSString stringWithFormat:@"%@ %@", [code substringToIndex:3], [code substringFromIndex:3]] : code;
+    NSBox *plate = [[NSBox alloc] initWithFrame:NSMakeRect(0, 0, 228, 64)];
+    plate.boxType = NSBoxCustom; plate.titlePosition = NSNoTitle; plate.borderWidth = 0; plate.cornerRadius = 12;
+    plate.fillColor = [NSColor.labelColor colorWithAlphaComponent:0.07];
+    plate.contentViewMargins = NSZeroSize;
+    NSMutableParagraphStyle *centre = [NSMutableParagraphStyle new];
+    centre.alignment = NSTextAlignmentCenter;
+    NSTextField *digits = [NSTextField labelWithAttributedString:[[NSAttributedString alloc] initWithString:shown attributes:@{
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:32 weight:NSFontWeightMedium],
+        NSKernAttributeName: @3.0, NSForegroundColorAttributeName: NSColor.labelColor, NSParagraphStyleAttributeName: centre}]];
+    CGFloat h = digits.fittingSize.height;
+    digits.frame = NSMakeRect(0, (64 - h) / 2, 228, h);
+    [plate.contentView addSubview:digits];
+    return plate;
+}
+
+int MBApprove(const char *title, const char *message, const char *code, int timeoutSec) {
     NSString *t = [NSString stringWithUTF8String:title], *m = [NSString stringWithUTF8String:message];
+    NSString *digits = [NSString stringWithUTF8String:code];
     __block NSModalResponse r = NSModalResponseAbort;
     dispatch_sync(dispatch_get_main_queue(), ^{
         NSAlert *a = [NSAlert new];
         a.messageText = t;
         a.informativeText = m;
+        if (digits.length) a.accessoryView = codeView(digits);
         [a addButtonWithTitle:@"승인"];
         [a addButtonWithTitle:@"거부"];
         a.window.level = NSFloatingWindowLevel;
