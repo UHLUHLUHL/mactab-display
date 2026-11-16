@@ -275,10 +275,7 @@ func GetMonitors() []MonitorInfo {
 		}
 	}
 
-	monitorEnumMu.Lock()
-	defer monitorEnumMu.Unlock()
-
-	cb := syscall.NewCallback(func(hMon uintptr, hdc uintptr, lprc uintptr, lparam uintptr) uintptr {
+	enumerateMonitors(func(hMon uintptr) bool {
 		var mi monitorInfoExW
 		mi.CbSize = uint32(unsafe.Sizeof(mi))
 		r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi)))
@@ -323,10 +320,8 @@ func GetMonitors() []MonitorInfo {
 				})
 			}
 		}
-		return 1
+		return true
 	})
-
-	_, _, _ = procEnumDisplayMonitors.Call(0, 0, cb, 0)
 	if len(list) == 0 && vs.Width > 0 && vs.Height > 0 {
 		list = append(list, MonitorInfo{
 			ID:      "PRIMARY",

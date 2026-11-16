@@ -21,8 +21,8 @@ enum DesktopProfile: String, CaseIterable {
         }
     }
     var sharesInput: Bool { self != .independent }
-    static func forInput(_ input: UInt32, hasBuiltin: Bool, independent: Bool) -> DesktopProfile? {
-        if input == 0x12 { return .external }
+    static func forInput(_ input: UInt32, hasBuiltin: Bool, independent: Bool, macInput: UInt32 = 0x11) -> DesktopProfile? {
+        if input == macInput { return .external }
         if input == 0x0f { return independent || !hasBuiltin ? .independent : .laptop }
         return nil
     }

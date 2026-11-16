@@ -13,9 +13,8 @@ enum DesktopPreview {
     static func render(to url: URL) {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
-        let controller = ShareController(preview: true)
+        let controller = ShareController(preview:true,desktopConfiguredPreview:!CommandLine.arguments.contains("--preview-unconfigured"))
         let window = ShareWindow(controller: controller)
-        window.window?.appearance = NSAppearance(named:.aqua)
         guard let content = window.window?.contentView else { fatalError("No content view") }
         content.layoutSubtreeIfNeeded()
         guard let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds) else { fatalError("No bitmap") }

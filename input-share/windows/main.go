@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
@@ -17,6 +18,8 @@ import (
 	"time"
 )
 
+var defaultDesktopMode string
+
 func main() {
 	port := flag.Int("port", 49200, "TCP port to listen on")
 	name := flag.String("name", "", "Display name advertised over mDNS (defaults to hostname)")
@@ -24,7 +27,26 @@ func main() {
 	macEdge := flag.String("mac-edge", "left", "Windows screen edge where Mac is located (left, right, top, bottom)")
 	scaleDPI := flag.Bool("dpi-scale", true, "Scale pointer delta by Windows DPI factor")
 	restoreDisplays := flag.Bool("restore-displays", false, "Restore the saved Windows display arrangement, then exit")
+	bridge := flag.Bool("exchange-bridge", false, "Private IPC helper for the isolated Mac app")
+	dragProbe := flag.Bool("native-drag-probe", defaultDesktopMode == "native-drag-probe", "Run the isolated local OLE feasibility probe")
+	probeFolder := flag.String("probe-folder", "", "Private fixture folder for the native drag diagnostic")
 	flag.Parse()
+	if *dragProbe {
+		log.SetOutput(os.Stdout)
+		if err := runNativeDragProbe(*probeFolder); err != nil {
+			log.Print("G0 startup failed: ", err)
+			if defaultDesktopMode == "native-drag-probe" {
+				fmt.Print("Press Enter to close this diagnostic console...")
+				_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+			}
+			os.Exit(1)
+		}
+		return
+	}
+	if *bridge {
+		runExchangeBridge()
+		return
+	}
 	if *restoreDisplays {
 		m := newWorkspaceManager()
 		reply := m.handle(Message{Type: "displayProfile", Profile: "laptop"})
@@ -34,13 +56,14 @@ func main() {
 		log.Println(reply.Message)
 		return
 	}
+	startDesktopDiagnostics()
 	security, err := loadDesktopSecurity(*token)
 	if err != nil {
 		log.Fatalf("Cannot load the Input Share identity: %v", err)
 	}
 	*token = security.Token
 	log.Printf("Device code: %s", security.Fingerprint[:16])
-	log.Printf("Connection key (enter only in your Mac Input Share app): %s", security.Token)
+	fmt.Fprintf(os.Stdout, "Connection key (enter only in your Mac Input Share app): %s\n", security.Token)
 
 	InitPlatform()
 	elevated := IsElevated()
@@ -92,11 +115,14 @@ func main() {
 	}
 
 	workspace := newWorkspaceManager()
+	exchange := &exchangeHub{}
 	hook := NewMouseHook()
 	hook.Start()
 	defer hook.Stop()
 
 	kbdHook := NewKeyboardHook()
+	kbdHook.PreparePaste = exchange.paste
+	kbdHook.CancelExchange = exchange.cancelIfBusy
 	kbdHook.EmergencyRelease = func() { hook.SetCapturing(false, 0, 0) }
 	kbdHook.RestoreDisplays = func() {
 		reply := workspace.handle(Message{Type: "displayProfile", Profile: "laptop", SwitchInput: true})
@@ -150,6 +176,7 @@ func main() {
 				scaleDPI:   *scaleDPI,
 				elevated:   elevated,
 				workspace:  workspace,
+				exchange:   exchange,
 				acquire:    func() bool { return activeSession.CompareAndSwap(false, true) },
 				release:    func() { activeSession.Store(false) },
 			}, hook, kbdHook)
@@ -160,6 +187,7 @@ func main() {
 }
 
 type sessionConfig struct {
+	exchange       *exchangeHub
 	deviceID       string
 	deviceName     string
 	token          string

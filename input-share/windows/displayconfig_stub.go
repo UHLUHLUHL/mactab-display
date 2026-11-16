@@ -18,3 +18,6 @@ func (unsupportedDisplays) input(string) (uint32, error) {
 func (unsupportedDisplays) setInput(string, uint32) error {
 	return errors.New("Windows가 아닙니다")
 }
+func (unsupportedDisplays) active(string) (bool, error) {
+	return false, errors.New("Windows가 아닙니다")
+}

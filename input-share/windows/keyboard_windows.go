@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -193,12 +194,30 @@ func InjectKeyboardReport(prev, next [8]byte) {
 	}
 
 	if len(inputs) > 0 {
-		_, _, _ = procSendInput.Call(
+		sent, _, err := procSendInput.Call(
 			uintptr(len(inputs)),
 			uintptr(unsafe.Pointer(&inputs[0])),
 			unsafe.Sizeof(inputs[0]),
 		)
+		if int(sent) != len(inputs) {
+			logKeyboardInjectFailure(int(sent), len(inputs), err)
+		}
 	}
+}
+
+var lastKeyboardInjectLog atomic.Int64
+
+// logKeyboardInjectFailure records why Mac keystrokes did not reach Windows.
+// SendInput is blocked silently by UIPI when the focused window runs as
+// administrator (error 5) and by the secure desktop (lock screen, UAC).
+// Key codes are never logged. At most one line every 10 seconds.
+func logKeyboardInjectFailure(sent, want int, err error) {
+	now := time.Now().UnixNano()
+	last := lastKeyboardInjectLog.Load()
+	if now-last < int64(10*time.Second) || !lastKeyboardInjectLog.CompareAndSwap(last, now) {
+		return
+	}
+	log.Printf("keyboard inject: SendInput delivered %d/%d events (%v); the focused Windows app may run as administrator", sent, want, err)
 }
 
 func containsKey(slice []byte, target byte) bool {
@@ -301,6 +320,9 @@ type KeyboardHook struct {
 	emergency        chan struct{}
 	EmergencyRelease func()
 	RestoreDisplays  func()
+	PreparePaste     func(uint64) bool
+	CancelExchange   func() bool
+	pasteHeld        bool
 	restoreBusy      atomic.Bool
 
 	mu          sync.Mutex
@@ -417,7 +439,12 @@ func (k *KeyboardHook) handleHook(wParam uint32, info *kbdLLHookStruct) bool {
 	}
 
 	// Emergency return: Ctrl + Alt + Escape
-	if capturing && down && vk == 0x1B && (k.mods&0x11) != 0 && (k.mods&0x44) != 0 {
+	escapeShortcut := down && vk == 0x1b && k.mods&0x11 != 0 && k.mods&0x44 != 0
+	cancellingExchange := false
+	if escapeShortcut && k.CancelExchange != nil {
+		cancellingExchange = k.CancelExchange()
+	}
+	if escapeShortcut && (capturing || cancellingExchange) {
 		k.mods = 0
 		k.keys = nil
 		k.capturing.Store(false)
@@ -428,6 +455,16 @@ func (k *KeyboardHook) handleHook(wParam uint32, info *kbdLLHookStruct) bool {
 		case k.emergency <- struct{}{}:
 		default:
 		}
+		return true
+	}
+	if vk == 0x56 && k.pasteHeld {
+		if up {
+			k.pasteHeld = false
+		}
+		return true
+	}
+	if !capturing && down && vk == 0x56 && k.mods&0x11 != 0 && k.mods&0xee == 0 && k.PreparePaste != nil && k.PreparePaste(exchangePasteTarget()) {
+		k.pasteHeld = true
 		return true
 	}
 

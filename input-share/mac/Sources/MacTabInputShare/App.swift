@@ -4,6 +4,8 @@ import InputShareCore
 @main
 enum Entry {
     static func main() {
+        if CommandLine.arguments.contains("--native-drag-probe") { NativeDragProbe.run(); return }
+        if CommandLine.arguments.contains("--check-exchange-clipboard") { ExchangeBroker.checkClipboardWorker(); return }
         if CommandLine.arguments.contains("--check-desktop") { DesktopChecks.run(); return }
         if let index = CommandLine.arguments.firstIndex(of:"--preview-desktop"), CommandLine.arguments.indices.contains(index+1) {
             DesktopPreview.render(to:URL(fileURLWithPath:CommandLine.arguments[index+1]));return
@@ -37,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var desktopStatus: NSStatusItem?
     private var suppressInitialWindow = CommandLine.arguments.contains("--background")
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if DesktopBuild.standalone { installDesktopMenu() }
         window = ShareWindow(controller:controller)
         if DesktopBuild.standalone {
             let status = NSStatusBar.system.statusItem(withLength:NSStatusItem.squareLength)
@@ -62,6 +65,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self, !self.suppressInitialWindow else { return }
             self.showWindow()
         }
+    }
+    private func installDesktopMenu() {
+        let main = NSMenu()
+        let application = NSMenuItem(); let appMenu = NSMenu(title:"입력 공유")
+        appMenu.addItem(withTitle:"입력 공유 종료",action:#selector(quit),keyEquivalent:"q").target = self
+        application.submenu = appMenu;main.addItem(application)
+        let editing = NSMenuItem();let editMenu = NSMenu(title:"편집")
+        for (title,action,key) in [("실행 취소","undo:","z"),("잘라내기","cut:","x"),("복사","copy:","c"),("붙여넣기","paste:","v"),("모두 선택","selectAll:","a")] {
+            let item = editMenu.addItem(withTitle:title,action:NSSelectorFromString(action),keyEquivalent:key)
+            item.keyEquivalentModifierMask = [.command];item.isEnabled = true
+        }
+        editing.submenu = editMenu;main.addItem(editing);NSApp.mainMenu = main
     }
     func application(_ application: NSApplication, open urls: [URL]) {
         if DesktopBuild.standalone { showWindow(); return }
@@ -109,9 +124,11 @@ final class ShareWindow: NSWindowController {
     private let autoConnect = NSButton(checkboxWithTitle:"자동 연결",target:nil,action:nil)
     private let reconnect = NSButton(checkboxWithTitle:"자동 재연결",target:nil,action:nil)
     private let desktopProfiles = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let automaticInput = NSButton(checkboxWithTitle: "Dell 입력도 자동 전환 (DP ↔ HDMI 2)", target: nil, action: nil)
+    private let automaticInput = NSButton(checkboxWithTitle: "Dell 입력도 자동 전환 (DP ↔ HDMI 1)", target: nil, action: nil)
     private let followInput = NSButton(checkboxWithTitle: "모니터에서 입력을 바꾸면 구성도 따라가기", target: nil, action: nil)
     private let applyProfileButton = NSButton(title: "구성 적용", target: nil, action: nil)
+    private let clipboardSharing = NSButton(checkboxWithTitle:"클립보드·파일 공유",target:nil,action:nil)
+    private let exchangeStatus = NSTextField(wrappingLabelWithString:"")
     private var discovered: [TabletDevice] = []
     private var discoveredPeers: [NetworkPeer] = []
     private var manualPeers: [NetworkPeer] = []
@@ -127,6 +144,7 @@ final class ShareWindow: NSWindowController {
     }
     private var entries: [DeviceEntry] = []
     private let canvas: ArrangementView
+    private var desktopPane: DesktopSharePane?
 
     init(controller:ShareController) {
         self.controller = controller; canvas = ArrangementView(controller:controller)
@@ -134,9 +152,18 @@ final class ShareWindow: NSWindowController {
         w.title = "MacTab 입력 공유"; w.minSize = NSSize(width:740,height:670); w.center(); w.isReleasedWhenClosed = false
         if DesktopBuild.standalone {
             w.title = "Mac ↔ Windows 입력 공유"
-            w.setContentSize(NSSize(width: 900, height: 850)); w.minSize = NSSize(width: 800, height: 810)
+            w.setContentSize(NSSize(width: 900, height: 940)); w.minSize = NSSize(width: 800, height: 900)
         }
         super.init(window:w)
+        if DesktopBuild.standalone {
+            w.setContentSize(NSSize(width:800,height:840));w.minSize = NSSize(width:760,height:620)
+            let pane = DesktopSharePane(controller:controller);desktopPane = pane;w.contentView = pane
+            clipboardSharing.target = self;clipboardSharing.action = #selector(changeClipboardSharing)
+            let cancelTransfer = NSButton(title:"전송 취소",target:self,action:#selector(cancelTransfer))
+            exchangeStatus.font = .systemFont(ofSize:11);exchangeStatus.textColor = .secondaryLabelColor
+            pane.addAdvancedControls([row(clipboardSharing,cancelTransfer),exchangeStatus])
+            return
+        }
         if let data = controller.settings.data(forKey: "manualNetworkPeers"),
            let saved = try? JSONDecoder().decode([NetworkPeer].self, from: data) {
             let valid = saved.filter { ShareController.isValidNetworkPeer($0) }
@@ -170,7 +197,7 @@ final class ShareWindow: NSWindowController {
         if DesktopBuild.standalone { title.stringValue = "두 컴퓨터, 어느 쪽 키보드와 마우스로든" }
         title.font = .systemFont(ofSize:23,weight:.semibold); root.addArrangedSubview(title)
         let description = NSTextField(labelWithString:"갤럭시탭 또는 Windows PC를 연결하고, 화면 끝에서 입력을 넘겨주세요.")
-        if DesktopBuild.standalone { description.stringValue = "LG는 Windows, Dell은 DP / HDMI 2. 화면 끝에서 Mac과 Windows를 오갑니다." }
+        if DesktopBuild.standalone { description.stringValue = "LG는 Windows, Dell은 DP / HDMI 1. 화면 끝에서 Mac과 Windows를 오갑니다." }
         description.textColor = .secondaryLabelColor; root.addArrangedSubview(description)
 
         devices.target = self; devices.action = #selector(selectDevice)
@@ -195,6 +222,11 @@ final class ShareWindow: NSWindowController {
             followInput.state = controller.followMonitorInput ? .on : .off
             root.addArrangedSubview(row(automaticInput))
             root.addArrangedSubview(row(followInput))
+            clipboardSharing.target = self; clipboardSharing.action = #selector(changeClipboardSharing)
+            let cancelTransfer = NSButton(title:"전송 취소",target:self,action:#selector(cancelTransfer))
+            root.addArrangedSubview(row(clipboardSharing,cancelTransfer))
+            exchangeStatus.font = .systemFont(ofSize:11); exchangeStatus.textColor = .secondaryLabelColor
+            root.addArrangedSubview(exchangeStatus)
         }
 
         let layoutTitle = NSTextField(labelWithString:"기기 배치")
@@ -240,7 +272,12 @@ final class ShareWindow: NSWindowController {
         let row = NSStackView(views:views); row.orientation = .horizontal; row.alignment = .centerY; row.spacing = 12
         return row
     }
+    @objc private func changeClipboardSharing() { controller.sharesClipboard = clipboardSharing.state == .on }
+    @objc private func cancelTransfer() { controller.exchange.cancel() }
     func refresh() {
+        clipboardSharing.state = controller.sharesClipboard ? .on : .off
+        exchangeStatus.stringValue = controller.exchange.status
+        if let pane = desktopPane {pane.refresh();return}
         statusLabel.stringValue = controller.validLayout ? controller.status : "다른 Mac 화면과 겹칩니다. 상대 기기를 바깥쪽 가장자리로 옮기세요."
         if controller.usingFreeArrangement {
             let mode = controller.isClamshellMode ? "클램쉘 모드" : "노트북 내장 화면 포함"
@@ -306,17 +343,22 @@ final class ShareWindow: NSWindowController {
            !allPeers.contains(where: { $0.id == current.id || $0.endpoint == current.endpoint }) {
             allPeers.append(current)
         }
+        if DesktopBuild.standalone { allPeers = NetworkPeer.desktopPeers(allPeers) }
         entries = discovered.map { .android($0) } + allPeers.map { .windows($0) }
         devices.removeAllItems()
         devices.addItems(withTitles: entries.isEmpty ? [DesktopBuild.standalone ? "Windows PC 탐색 중 · 에이전트 실행 확인" : "기기 탐색 중 · 갤탭 디버깅 또는 Windows PC 실행 확인"] : entries.map(\.label))
 
         var selectedIdx: Int?
         if let peer = controller.selectedPeer {
-            selectedIdx = entries.firstIndex {
-                if case .windows(let p) = $0 {
-                    return p.id == peer.id || p.endpoint == peer.endpoint
+            if DesktopBuild.standalone {
+                selectedIdx = NetworkPeer.selectedIndex(in:allPeers,matching:peer)
+            } else {
+                selectedIdx = entries.firstIndex {
+                    if case .windows(let p) = $0 {
+                        return p.id == peer.id || p.endpoint == peer.endpoint
+                    }
+                    return false
                 }
-                return false
             }
         } else if let dev = controller.selectedDevice {
             selectedIdx = entries.firstIndex { if case .android(let d) = $0 { return d.serial == dev.serial }; return false }
@@ -326,9 +368,10 @@ final class ShareWindow: NSWindowController {
         }
         if let idx = selectedIdx, entries.indices.contains(idx) {
             devices.selectItem(at: idx)
-            applySelectedEntry(entries[idx])
+            if !DesktopBuild.standalone || !controller.enabled { applySelectedEntry(entries[idx]) }
         }
         connectionButton.isEnabled = !entries.isEmpty || controller.enabled
+        if DesktopBuild.standalone { refresh() }
     }
     private func applySelectedEntry(_ entry: DeviceEntry) {
         switch entry {
@@ -343,6 +386,7 @@ final class ShareWindow: NSWindowController {
     @objc private func selectDevice() {
         let index = devices.indexOfSelectedItem
         if entries.indices.contains(index) { applySelectedEntry(entries[index]) }
+        if DesktopBuild.standalone { refresh() }
     }
     @objc private func applyDesktopProfile() {
         guard DesktopProfile.allCases.indices.contains(desktopProfiles.indexOfSelectedItem) else { return }
@@ -567,8 +611,8 @@ final class ArrangementView: NSView {
         } else {
             tile(controller.tabletRect,
                  title: controller.targetDisplayName,
-                 subtitle: controller.isRemote ? "조작 중" : "드래그해서 배치",
-                 symbol: controller.isWindowsTarget ? "desktopcomputer" : "ipad.landscape",
+                 subtitle: DesktopBuild.standalone ? "연결 후 Windows 모니터가 표시됩니다" : (controller.isRemote ? "조작 중" : "드래그해서 배치"),
+                 symbol: DesktopBuild.standalone || controller.isWindowsTarget ? "desktopcomputer" : "ipad.landscape",
                  active: controller.isRemote,
                  accent: true)
         }

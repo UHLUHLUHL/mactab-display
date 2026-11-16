@@ -21,10 +21,51 @@ struct NetworkPeer: Equatable, Hashable, Codable {
             return "\(name) · \(host):\(port)"
         }
     }
+
+    func isDiscoveryAlias(of other: NetworkPeer) -> Bool {
+        if id == other.id || endpoint == other.endpoint { return true }
+        // Bonjour's instance name and the UDP beacon carry the same agent
+        // name. Two direct addresses are not merged merely by display name.
+        let serviceName: String
+        let directName: String
+        switch (endpoint, other.endpoint) {
+        case (.bonjour(let name, let type, _), .hostPort):
+            guard type.trimmingCharacters(in:CharacterSet(charactersIn:".")) == "_mactab-input._tcp" else { return false }
+            serviceName = name; directName = other.name
+        case (.hostPort, .bonjour(let name, let type, _)):
+            guard type.trimmingCharacters(in:CharacterSet(charactersIn:".")) == "_mactab-input._tcp" else { return false }
+            serviceName = name; directName = self.name
+        default: return false
+        }
+        return !serviceName.isEmpty && serviceName == directName
+    }
+
+    static func desktopPeers(_ candidates: [NetworkPeer]) -> [NetworkPeer] {
+        var direct: [NetworkPeer] = [], services: [NetworkPeer] = []
+        for peer in candidates {
+            switch peer.endpoint {
+            case .hostPort:
+                if !direct.contains(where: { $0.id == peer.id || $0.endpoint == peer.endpoint }) { direct.append(peer) }
+            case .bonjour:
+                if !services.contains(where: { $0.id == peer.id || $0.endpoint == peer.endpoint }) { services.append(peer) }
+            }
+        }
+        return direct + services.filter { service in
+            // Keep ambiguous advertisements instead of hiding a different PC.
+            direct.filter { service.isDiscoveryAlias(of:$0) }.count != 1
+        }
+    }
+
+    static func selectedIndex(in peers: [NetworkPeer], matching selected: NetworkPeer) -> Int? {
+        if let exact = peers.firstIndex(where: { $0.id == selected.id || $0.endpoint == selected.endpoint }) { return exact }
+        let aliases = peers.indices.filter { peers[$0].isDiscoveryAlias(of:selected) }
+        return aliases.count == 1 ? aliases[0] : nil
+    }
 }
 
 /// Direct TCP + Bonjour mDNS + UDP beacon + fast LAN probe transport for Windows peers.
 final class NetworkTransport {
+    var onExchangeSession: (([String:Any], NWEndpoint, String) -> Void)?
     var onMessage: (([String: Any]) -> Void)?
     var onFailure: ((String) -> Void)?
     var onStatus: ((String) -> Void)?
@@ -39,6 +80,7 @@ final class NetworkTransport {
     private var pingID: UInt64 = 0
     private var fastPing = false
     private var peerFingerprint = ""
+    private var pendingAuthorizationKey = ""
 
     private static var browser: NWBrowser?
     private static var bonjourPeers: [NetworkPeer] = []
@@ -68,6 +110,7 @@ final class NetworkTransport {
     }
 
     static func currentPeers() -> [NetworkPeer] {
+        if DesktopBuild.standalone { return NetworkPeer.desktopPeers(lanPeers + bonjourPeers) }
         // Prefer direct hostPort peers when same host/name exists so reconnects are instant.
         var combined = lanPeers
         for b in bonjourPeers {
@@ -369,25 +412,42 @@ final class NetworkTransport {
                     let fingerprint = self.peerFingerprint
                     DispatchQueue.main.async {
                         guard self.queue.sync(execute: { self.generation == g }) else { return }
-                        let key = token.isEmpty ? DesktopTrust.authorize(peer: peer, fingerprint: fingerprint) : token
-                        self.queue.async {
-                            guard self.generation == g else { return }
-                            guard let key else { self.fail("연결 확인을 취소했습니다", generation: g); return }
-                            self.sendNow(["type": "hello", "protocol": 2, "token": key], generation: g)
-                            self.receive(conn, generation: g)
-                            self.startHeartbeat(generation: g)
+                        let authorized: (String?) -> Void = { key in
+                            self.queue.async {
+                                guard self.generation == g else {return}
+                                guard let key else {self.fail("연결 확인을 취소했습니다",generation:g);return}
+                                self.pendingAuthorizationKey = key
+                                self.sendNow(["type": "hello", "protocol": 2, "token": key, "deviceId":ExchangeBroker.peerID], generation:g)
+                                self.receive(conn,generation:g);self.startHeartbeat(generation:g)
+                            }
                         }
+                        if !token.isEmpty {authorized(token)}
+                        else {DesktopTrust.authorize(peer:peer,fingerprint:fingerprint,isCurrent:{self.queue.sync {self.generation == g}},completion:authorized)}
                     }
                 case .failed(let err):
-                    self.fail("네트워크 입력 연결 오류: \(err.localizedDescription)", generation: g)
+                    self.fail(Self.connectionFailure(err), generation: g)
                 case .waiting(let err):
-                    self.status("연결 대기 중: \(err.localizedDescription)")
+                    self.fail(Self.connectionFailure(err),generation:g)
                 default:
                     break
                 }
             }
             conn.start(queue: self.queue)
+            self.queue.asyncAfter(deadline:.now()+8) { [weak self,weak conn] in
+                guard let self,let conn,self.generation == g else{return}
+                switch conn.state {
+                case .ready,.cancelled,.failed: return
+                default: self.fail("Windows 입력 공유 앱에 연결할 수 없습니다. Windows에서 실행 창이 켜져 있는지 확인하세요.",generation:g)
+                }
+            }
         }
+    }
+
+    private static func connectionFailure(_ error:NWError) -> String {
+        if case .posix(let code) = error, code == .ETIMEDOUT || code == .ECONNREFUSED || code == .EHOSTUNREACH {
+            return "Windows 입력 공유 앱에 연결할 수 없습니다. Windows에서 실행 창과 네트워크를 확인하세요."
+        }
+        return "Windows 연결이 끊겼습니다. 실행 창과 네트워크를 확인하세요."
     }
 
     func send(_ message: [String: Any]) {
@@ -447,9 +507,18 @@ final class NetworkTransport {
                         self.sendNow(["type": "pong", "id": object["id"] ?? 0], generation: g)
                     }
                     if object["reason"] as? String == "invalid_token" { DesktopTrust.forgetKey(self.peerFingerprint) }
+                    if object["type"] as? String == "hello", object["nativeCursor"] as? Bool == true, (object["protocol"] as? NSNumber)?.intValue == 2 {
+                        DesktopTrust.rememberValidated(self.pendingAuthorizationKey,fingerprint:self.peerFingerprint)
+                        self.pendingAuthorizationKey = ""
+                    }
+                    let endpoint = c.currentPath?.remoteEndpoint ?? c.endpoint
+                    let fingerprint = self.peerFingerprint
                     DispatchQueue.main.async {
                         guard self.queue.sync(execute: { self.generation == g }) else { return }
                         self.onMessage?(object)
+                        if DesktopBuild.standalone, object["type"] as? String == "hello" {
+                            self.onExchangeSession?(object,endpoint,fingerprint)
+                        }
                     }
                 }
                 if self.buffer.count > 8192 {
@@ -500,6 +569,7 @@ final class NetworkTransport {
     }
 
     private func cleanup() {
+        pendingAuthorizationKey = ""
         timer?.cancel()
         timer = nil
         connection?.cancel()

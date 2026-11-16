@@ -48,7 +48,7 @@ final class EdgeTransition {
 
     func dismiss() {
         guard panel?.isVisible == true else { return }
-        surface.cancelSending()
+        surface.dismiss()
     }
 
     // Compatibility shims for preview/legacy call sites.
@@ -214,7 +214,10 @@ private final class EdgeSurface: NSView {
         ensureTicker()
     }
 
+    func dismiss() { stopAndFinish() }
+
     func cancelSending() {
+        if DesktopBuild.standalone && mode == .receiveEmerge {stopAndFinish();return}
         guard mode == .sending else { return }
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             stopAndFinish(); return
@@ -242,7 +245,7 @@ private final class EdgeSurface: NSView {
         visualE = 0
         targetE = 0.08
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            renderReceive(bulge: 50, skew: tilt * 24, bodyAlpha: 0.9, arrowInward: 22, arrowAlpha: 1)
+            renderReceive(bulge: DesktopBuild.standalone ? 18 : 50, skew: DesktopBuild.standalone ? 0 : tilt * 24, bodyAlpha: 0.9, arrowInward: 22, arrowAlpha: DesktopBuild.standalone ? 0 : 1)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in self?.stopAndFinish() }
             return
         }
@@ -254,7 +257,7 @@ private final class EdgeSurface: NSView {
         guard mode == .receiveEmerge else { return }
         let vertical = edge == .left || edge == .right
         let length = vertical ? bounds.height : bounds.width
-        if visualE < 0.55 {
+        if visualE < 0.55 && !DesktopBuild.standalone {
             targetAlong = max(118.0, min(length - 118.0, vertical ? contact.y : contact.x))
             if hypot(direction.x, direction.y) > 0.3 {
                 directionVec = direction
@@ -334,6 +337,13 @@ private final class EdgeSurface: NSView {
             renderGlow(along: along, halfSpan: 120.0, depth: max(0.2, depth), skew: tilt * 18.0, intensity: releaseStartGlow * fade)
             if t >= 1.0 { stopAndFinish() }
         case .receiveEmerge:
+            if DesktopBuild.standalone {
+                let t = min(1.0,elapsed/0.32)
+                let bulge = 24.0 * sin(.pi*t)
+                renderReceive(bulge:bulge,skew:0,bodyAlpha:0.75*(1-t),arrowInward:0,arrowAlpha:0)
+                if t >= 1 {stopAndFinish()}
+                return
+            }
             let follow = 1.0 - exp(-28.0 * dt)
             along += (targetAlong - along) * follow
             tilt += (targetTilt - tilt) * follow
@@ -425,8 +435,8 @@ private final class EdgeSurface: NSView {
 
     private func renderReceive(bulge: Double, skew: Double, bodyAlpha: Double, arrowInward: Double, arrowAlpha: Double) {
         updateGlassFrame()
-        let fillPath = bulge > 0.2 ? bumpPath(along: along, halfSpan: 110.0, bulge: bulge, skew: skew, closed: true) : nil
-        let rimPath = bulge > 0.2 ? bumpPath(along: along, halfSpan: 110.0, bulge: bulge, skew: skew, closed: false) : nil
+        let fillPath = bulge > 0.2 ? bumpPath(along: along, halfSpan: DesktopBuild.standalone ? 44.0 : 110.0, bulge: bulge, skew: skew, closed: true) : nil
+        let rimPath = bulge > 0.2 ? bumpPath(along: along, halfSpan: DesktopBuild.standalone ? 44.0 : 110.0, bulge: bulge, skew: skew, closed: false) : nil
         let angle = arrowAngle(vx: directionVec.x, vy: -directionVec.y)
 
         CATransaction.begin()

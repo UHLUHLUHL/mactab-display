@@ -2,6 +2,7 @@
 """Build only this additive module. No package installs or existing MacTab build outputs."""
 import argparse
 import os
+import platform
 from pathlib import Path
 import plistlib
 import shutil
@@ -92,24 +93,32 @@ def build_desktop(opt):
     if opt.test:
         run('/usr/bin/swift', 'run', *common, 'InputShareCoreChecks')
         run(binary_dir / 'MacTabInputShare', '--check-desktop')
+        run(binary_dir / 'MacTabInputShare', '--check-exchange-clipboard')
     out = opt.output_dir or BUILD / 'desktop'
     app = out / 'Mac Windows Input Share.app'
     macos = app / 'Contents/MacOS'
     macos.mkdir(parents=True, exist_ok=True)
     shutil.copy2(binary_dir / 'MacTabInputShare', macos / 'MacTabInputShare')
+    helper_dir = app / 'Contents/Helpers'
+    helper_dir.mkdir(parents=True, exist_ok=True)
+    helper_env = dict(os.environ, GOTOOLCHAIN='local', CGO_ENABLED='0', GOOS='darwin',
+                      GOARCH='arm64' if platform.machine() == 'arm64' else 'amd64')
+    subprocess.run(['go','build','-trimpath','-ldflags=-s -w','-o',str(helper_dir / 'mactab-exchange'),'.'],
+                   cwd=ROOT / 'windows', env=helper_env, check=True)
     with (app / 'Contents/Info.plist').open('wb') as f:
         plistlib.dump({
             'CFBundleName': 'Mac Windows Input Share',
             'CFBundleDisplayName': 'Mac ↔ Windows 입력 공유',
             'CFBundleIdentifier': 'com.androidmac.mactab.desktop-inputshare',
             'CFBundleExecutable': 'MacTabInputShare', 'CFBundlePackageType': 'APPL',
-            'CFBundleVersion': '2', 'CFBundleShortVersionString': '0.2.0',
+            'CFBundleVersion': '3', 'CFBundleShortVersionString': '0.3.0',
             'LSMinimumSystemVersion': '14.0', 'LSUIElement': True,
             'NSHighResolutionCapable': True, 'NSBonjourServices': ['_mactab-input._tcp'],
             'NSLocalNetworkUsageDescription': 'Windows PC와 연결하여 키보드와 마우스를 공유합니다.'
         }, f)
     identity = os.environ.get('MACTAB_SIGN', 'MacTab Local')
     known = subprocess.run(['/usr/bin/security', 'find-certificate', '-c', identity], capture_output=True).returncode == 0
+    run('/usr/bin/codesign', '--force', '--sign', identity if known else '-', helper_dir / 'mactab-exchange')
     run('/usr/bin/codesign', '--force', '--sign', identity if known else '-', app)
     print(f'Built isolated desktop app: {app}', flush=True)
 

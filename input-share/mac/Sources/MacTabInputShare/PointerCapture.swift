@@ -29,7 +29,7 @@ final class PointerCapture {
             return (w, v)
         }
         let w = CaptureWindow(contentRect:frame,styleMask:.borderless,backing:.buffered,defer:false)
-        w.title = "Galaxy Tab 입력 제어"
+        w.title = DesktopBuild.standalone ? "Windows 입력 제어" : "Galaxy Tab 입력 제어"
         // Non-zero minimal alpha keeps WindowServer cursor hit-testing on this window instead of passing through.
         w.isOpaque = false; w.backgroundColor = NSColor(white:0,alpha:0.004); w.hasShadow = false
         w.level = NSWindow.Level(rawValue:NSWindow.Level.statusBar.rawValue+2)
@@ -51,19 +51,17 @@ final class PointerCapture {
         let (w, view) = ensureWindow(frame: frame)
         let current = CGEvent(source:nil)?.location ?? CGPoint(x:r.center.x,y:r.center.y)
         let clamped = CGPoint(x:min(r.maxX-2,max(r.x+2,current.x)),y:min(r.maxY-2,max(r.y+2,current.y)))
-        parkingPoint = clamped
+        parkingPoint = DesktopBuild.standalone ? CGPoint(x:r.center.x,y:r.center.y) : clamped
         if !configuredConnection {
             let cid = CGSMainConnectionID()
             _ = CGSSetConnectionProperty(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
             configuredConnection = true
         }
         view.applyEmptyCursor()
-        if !hidNSCursor { NSCursor.hide(); hidNSCursor = true }
-        if !disconnected, CGAssociateMouseAndMouseCursorPosition(0) == .success {
-            disconnected = true
-        }
-        if hiddenDisplay == nil, CGDisplayHideCursor(screen.id) == .success {
-            hiddenDisplay = screen.id
+        if !DesktopBuild.standalone {
+            if !hidNSCursor { NSCursor.hide(); hidNSCursor = true }
+            if !disconnected, CGAssociateMouseAndMouseCursorPosition(0) == .success { disconnected = true }
+            if hiddenDisplay == nil, CGDisplayHideCursor(screen.id) == .success { hiddenDisplay = screen.id }
         }
         w.makeKeyAndOrderFront(nil)
         if !NSApp.isActive {

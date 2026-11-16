@@ -67,6 +67,8 @@ type KeyboardHook struct {
 	emergency        chan struct{}
 	EmergencyRelease func()
 	RestoreDisplays  func()
+	PreparePaste     func(uint64) bool
+	CancelExchange   func() bool
 }
 
 func NewKeyboardHook() *KeyboardHook {

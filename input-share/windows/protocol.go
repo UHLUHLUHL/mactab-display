@@ -38,18 +38,22 @@ type EdgeBridge struct {
 
 // Message represents a single JSON-line packet exchanged between Mac and Windows.
 type Message struct {
-	Type           string `json:"type"`
-	Source         string `json:"source,omitempty"`
-	TargetScreen   uint32 `json:"targetScreen,omitempty"`
-	TokenRequired  bool   `json:"tokenRequired,omitempty"`
-	Profile        string `json:"profile,omitempty"`
-	RequestID      uint64 `json:"requestId,omitempty"`
-	Success        bool   `json:"success,omitempty"`
-	Message        string `json:"message,omitempty"`
-	SharedMonitor  string `json:"sharedMonitor,omitempty"`
-	SwitchInput    bool   `json:"switchInput,omitempty"`
-	InputSource    uint32 `json:"inputSource,omitempty"`
-	SharingEnabled *bool  `json:"sharingEnabled,omitempty"`
+	ExchangeSession string   `json:"exchangeSession,omitempty"`
+	ExchangeToken   string   `json:"exchangeToken,omitempty"`
+	Lane            string   `json:"lane,omitempty"`
+	Type            string   `json:"type"`
+	Source          string   `json:"source,omitempty"`
+	TargetScreen    uint32   `json:"targetScreen,omitempty"`
+	TokenRequired   bool     `json:"tokenRequired,omitempty"`
+	Profile         string   `json:"profile,omitempty"`
+	RequestID       uint64   `json:"requestId,omitempty"`
+	Success         bool     `json:"success,omitempty"`
+	Message         string   `json:"message,omitempty"`
+	SharedMonitor   string   `json:"sharedMonitor,omitempty"`
+	SwitchInput     bool     `json:"switchInput,omitempty"`
+	InputSource     uint32   `json:"inputSource,omitempty"`
+	DisplayInputs   []uint32 `json:"displayInputs,omitempty"`
+	SharingEnabled  *bool    `json:"sharingEnabled,omitempty"`
 
 	// Handshake / status
 	Protocol        int           `json:"protocol,omitempty"`

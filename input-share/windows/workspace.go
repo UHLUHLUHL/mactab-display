@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type displayBackend interface {
@@ -15,11 +16,15 @@ type displayBackend interface {
 	restore([]byte) error
 	input(string) (uint32, error)
 	setInput(string, uint32) error
+	// active reports whether the shared monitor still has an active Windows
+	// desktop path. Windows can re-enable it on its own (see ensureSplit).
+	active(string) (bool, error)
 }
 type workspaceRecord struct {
 	Original []byte `json:"original"`
 	Shared   string `json:"shared"`
 	External bool   `json:"external"`
+	MacInput uint32 `json:"macInput,omitempty"`
 	Profile  string `json:"profile,omitempty"`
 }
 type workspaceManager struct {
@@ -88,13 +93,23 @@ func (m *workspaceManager) handle(request Message) Message {
 		return reply
 	}
 	fail := func(err error) Message { reply.Message = err.Error(); return reply }
+	macInput := request.InputSource
+	if macInput == 0 {
+		macInput = m.record.MacInput
+	}
+	if macInput == 0 {
+		macInput = 0x11
+	}
+	if macInput != 0x11 && macInput != 0x12 {
+		return fail(errors.New("Mac 입력은 HDMI 1 또는 HDMI 2여야 합니다"))
+	}
 	if request.Profile == "external" {
 		if m.record.External {
 			if request.SwitchInput {
 				if err := m.backend.restore(m.record.Original); err != nil {
 					return fail(err)
 				}
-				err := m.backend.setInput(m.record.Shared, 0x12)
+				err := m.backend.setInput(m.record.Shared, macInput)
 				splitErr := m.backend.split(m.record.Shared)
 				if err != nil {
 					return fail(err)
@@ -103,9 +118,31 @@ func (m *workspaceManager) handle(request Message) Message {
 					return fail(splitErr)
 				}
 			}
+			resplit := false
+			if !request.SwitchInput {
+				// The record only says that this agent disabled the Dell once.
+				// SetDisplayConfig is applied without SAVE_TO_DATABASE, so a
+				// hot-plug (the Dell DP link changing when its OSD input is
+				// switched), sleep/wake or reboot makes Windows re-apply its
+				// stored LG+Dell topology. Check the live topology instead of
+				// trusting the record.
+				var err error
+				if resplit, err = m.ensureSplit(); err != nil {
+					return fail(err)
+				}
+			}
+			previousInput := m.record.MacInput
+			m.record.MacInput = macInput
+			if err := m.save(); err != nil {
+				m.record.MacInput = previousInput
+				return fail(err)
+			}
 			reply.Success = true
 			reply.SharedMonitor = m.record.Shared
 			reply.Message = "Mac 화면 구성을 유지합니다"
+			if resplit {
+				reply.Message = "Windows가 다시 켠 Dell 화면을 껐습니다"
+			}
 			return reply
 		}
 		original, err := m.backend.snapshot()
@@ -116,14 +153,14 @@ func (m *workspaceManager) handle(request Message) Message {
 			return fail(errors.New("공유할 Alienware 모니터를 먼저 선택하세요"))
 		}
 		prior := m.record
-		m.record = workspaceRecord{Original: original, Shared: shared}
+		m.record = workspaceRecord{Original: original, Shared: shared, MacInput: macInput}
 		if err = m.save(); err != nil {
 			m.record = prior
 			return fail(err)
 		}
 		switched := false
 		if request.SwitchInput {
-			if err = m.backend.setInput(shared, 0x12); err != nil {
+			if err = m.backend.setInput(shared, macInput); err != nil {
 				_ = m.backend.setInput(shared, 0x0f)
 				m.record = prior
 				_ = m.save()
@@ -152,7 +189,7 @@ func (m *workspaceManager) handle(request Message) Message {
 			return fail(err)
 		}
 		reply.SharedMonitor = shared
-		reply.InputSource = 0x12
+		reply.InputSource = macInput
 	} else if m.record.External {
 		if err := m.backend.restore(m.record.Original); err != nil {
 			return fail(err)
@@ -170,7 +207,7 @@ func (m *workspaceManager) handle(request Message) Message {
 			m.record.Profile = "external"
 			_ = m.backend.split(m.record.Shared)
 			if request.SwitchInput {
-				_ = m.backend.setInput(m.record.Shared, 0x12)
+				_ = m.backend.setInput(m.record.Shared, macInput)
 			}
 			return fail(err)
 		}
@@ -200,7 +237,55 @@ func (m *workspaceManager) handle(request Message) Message {
 	if request.SwitchInput {
 		reply.Message = "모니터 입력과 화면 구성을 적용했습니다"
 	} else {
-		reply.Message = "화면 구성을 적용했습니다. Alienware 입력은 DP / HDMI 2에서 직접 선택하세요"
+		reply.Message = "화면 구성을 적용했습니다. Dell 입력은 설정한 DP / HDMI 포트에서 직접 선택하세요"
 	}
 	return reply
+}
+
+// ensureSplit disables the shared monitor again when Windows has re-enabled
+// it while the external profile is recorded. It reports whether it had to.
+func (m *workspaceManager) ensureSplit() (bool, error) {
+	if !m.record.External || m.record.Shared == "" {
+		return false, nil
+	}
+	active, err := m.backend.active(m.record.Shared)
+	if err != nil {
+		return false, err
+	}
+	if !active {
+		return false, nil
+	}
+	if err = m.backend.split(m.record.Shared); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// enforce is the watcher entry point used by the session when the Windows
+// monitor list changes while the external profile is in use.
+func (m *workspaceManager) enforce() (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ensureSplit()
+}
+
+// enforceBudget stops the watcher from fighting Windows forever: at most
+// limit re-splits inside window. After that the user must re-apply manually.
+type enforceBudget struct {
+	attempts []time.Time
+}
+
+func (b *enforceBudget) allow(now time.Time, limit int, window time.Duration) bool {
+	kept := b.attempts[:0]
+	for _, t := range b.attempts {
+		if now.Sub(t) < window {
+			kept = append(kept, t)
+		}
+	}
+	b.attempts = kept
+	if len(b.attempts) >= limit {
+		return false
+	}
+	b.attempts = append(b.attempts, now)
+	return true
 }

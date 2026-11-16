@@ -158,14 +158,7 @@ func (windowsDisplays) split(shared string) error {
 	if err != nil {
 		return err
 	}
-	found := -1
-	for i, p := range s.Paths {
-		source, model, path := ccdNames(p)
-		if shared == path || shared == source || (shared == "AW2525HM" && strings.Contains(model, "AW2525HM")) {
-			found = i
-			break
-		}
-	}
+	found := sharedPathIndex(s, shared)
 	if found < 0 {
 		return errors.New("공유할 Alienware 화면을 찾을 수 없습니다")
 	}
@@ -200,7 +193,35 @@ func (windowsDisplays) split(shared string) error {
 		binary.LittleEndian.PutUint32(mode.Data[12:], uint32(px))
 		binary.LittleEndian.PutUint32(mode.Data[16:], uint32(py))
 	}
-	return applyCCD(s)
+	if err = applyCCD(s); err != nil {
+		return err
+	}
+	// SetDisplayConfig can report success while the path stays active; confirm.
+	if after, err := queryCCD(); err == nil && sharedPathIndex(after, shared) >= 0 {
+		return errors.New("Windows가 Dell 화면을 끄지 않았습니다. Windows 디스플레이 설정에서 Dell을 '이 디스플레이 연결 끊기'로 바꾼 뒤 다시 시도하세요")
+	}
+	return nil
+}
+
+// sharedPathIndex finds the shared monitor among the active CCD paths.
+func sharedPathIndex(s ccdSnapshot, shared string) int {
+	for i, p := range s.Paths {
+		if p.Flags&1 == 0 {
+			continue
+		}
+		source, model, path := ccdNames(p)
+		if shared == path || shared == source || (shared == "AW2525HM" && strings.Contains(model, "AW2525HM")) {
+			return i
+		}
+	}
+	return -1
+}
+func (windowsDisplays) active(shared string) (bool, error) {
+	s, err := queryCCD()
+	if err != nil {
+		return false, err
+	}
+	return sharedPathIndex(s, shared) >= 0, nil
 }
 func (windowsDisplays) restore(data []byte) error {
 	var saved ccdSnapshot
@@ -233,19 +254,16 @@ func physicalFor(shared string, action func(uintptr) error) error {
 		return errors.New("공유 모니터의 DDC/CI 경로를 찾을 수 없습니다")
 	}
 	var chosen uintptr
-	cb := syscall.NewCallback(func(h, _, _, _ uintptr) uintptr {
+	enumerateMonitors(func(h uintptr) bool {
 		var info monitorInfoExW
 		info.CbSize = uint32(unsafe.Sizeof(info))
 		ok, _, _ := procGetMonitorInfoW.Call(h, uintptr(unsafe.Pointer(&info)))
 		if ok != 0 && syscall.UTF16ToString(info.SzDevice[:]) == device {
 			chosen = h
-			return 0
+			return false
 		}
-		return 1
+		return true
 	})
-	monitorEnumMu.Lock()
-	procEnumDisplayMonitors.Call(0, 0, cb, 0)
-	monitorEnumMu.Unlock()
 	if chosen == 0 {
 		return errors.New("공유 모니터가 현재 Windows에서 활성화되지 않았습니다")
 	}
@@ -275,8 +293,8 @@ func (windowsDisplays) input(shared string) (uint32, error) {
 	return value, err
 }
 func (windowsDisplays) setInput(shared string, value uint32) error {
-	if value != 0x0f && value != 0x12 {
-		return errors.New("DP와 HDMI 2 입력만 사용할 수 있습니다")
+	if value != 0x0f && value != 0x11 && value != 0x12 {
+		return errors.New("DP, HDMI 1, HDMI 2 입력만 사용할 수 있습니다")
 	}
 	return physicalFor(shared, func(h uintptr) error {
 		ok, _, _ := procSetVCP.Call(h, 0x60, uintptr(value))

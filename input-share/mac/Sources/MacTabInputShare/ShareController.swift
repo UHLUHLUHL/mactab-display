@@ -30,7 +30,7 @@ struct RemoteMonitor: Equatable {
 /// The host integration surface is start/stop plus status/settings; no existing MacTab types.
 final class ShareController {
     var onUpdate: (() -> Void)?
-    private(set) var status = "갤럭시탭을 선택하고 연결하세요"
+    private(set) var status = DesktopBuild.standalone ? "Windows PC를 선택하고 연결하세요" : "갤럭시탭을 선택하고 연결하세요"
     private(set) var enabled = false
     private(set) var ready = false
     private(set) var tabletLocked = false
@@ -74,6 +74,7 @@ final class ShareController {
     let settings: UserDefaults
     let isPreview: Bool
     private var incomingControl = IncomingControl()
+    private var outgoingShortcuts = DesktopShortcutMapping()
     private let workspaceDisplays = MacWorkspaceDisplays()
     private(set) var desktopProfile: DesktopProfile = .laptop
     private(set) var applyingProfile = false
@@ -83,6 +84,29 @@ final class ShareController {
     private var pendingDesktopProfile: DesktopProfile?
     private var nextDisplayProbe = 0.0
     private var desktopConfigured = false
+    private var peerDisplayInputs = Set<UInt32>()
+    private(set) var desktopIssue: String?
+    var macInputSource: UInt32 { settings.integer(forKey:"macInputSource") == 0x12 ? 0x12 : 0x11 }
+    var hasConfiguredDesktop: Bool { desktopConfigured }
+    var desktopInputReady: Bool { ready && desktopIssue == nil && hasPermission && (tap != nil || isPreview) && desktopConfigured && !applyingProfile && sharingEnabled && (desktopProfile != .external || remoteMonitors.count == 1) }
+    var desktopSummary: String {
+        if !ready && lastFailureKind != nil { return status }
+        if !enabled { return "아직 연결하지 않았습니다" }
+        if !ready { return "Windows PC에 연결 중입니다" }
+        if !hasPermission { return "Mac 입력 제어 권한이 필요합니다" }
+        if tap == nil && !isPreview { return "Mac 입력 수집을 시작하지 못했습니다" }
+        if applyingProfile { return "화면 구성을 전환하고 있습니다…" }
+        if let issue = desktopIssue { return issue }
+        if !desktopConfigured { return "PC 연결 완료 · 화면 사용 방식을 고르고 아래 버튼을 누르세요" }
+        if !desktopProfile.sharesInput { return "각자 사용 중 · 기기 사이로 입력을 넘기지 않습니다" }
+        if desktopProfile == .external && remoteMonitors.count != 1 { return "Windows에 Dell 화면이 남아 있습니다 · 화면 구성을 다시 적용하세요" }
+        if !sharingEnabled { return "맥북 화면을 열거나 Dell을 Mac에서 사용하는 구성을 선택하세요" }
+        return desktopProfile == .external ? "공유 중 · LG 오른쪽 ↔ Dell 왼쪽으로 커서를 이동하세요" : "공유 중 · Windows Dell 아래 ↔ 맥북 위로 커서를 이동하세요"
+    }
+    func setMacInput(_ input: UInt32) {
+        guard input == 0x11 || input == 0x12 else { return }
+        settings.set(Int(input),forKey:"macInputSource"); nextDisplayProbe = 0; onUpdate?()
+    }
     private var resumingDesktop = false
     var sharingEnabled: Bool {
         selectedPeer == nil || ((!DesktopBuild.standalone || desktopConfigured)
@@ -96,12 +120,20 @@ final class ShareController {
     var capsAsLanguage = true { didSet { save() } }
     var autoConnect = true { didSet { save(); syncWatchdog(); onUpdate?() } }
     var autoReconnect = true { didSet { save() } }
-    var hasPermission: Bool { AXIsProcessTrusted() }
+    var hasPermission: Bool { isPreview || AXIsProcessTrusted() }
     var hasTrackpadPermission: Bool { TrackpadManager.hasListenPermission }
     var isRemote: Bool { owner.state == .remote }
     var isEntering: Bool { owner.state == .entering }
     private let transport = ADBTransport()
     private let netTransport = NetworkTransport()
+    let exchange = ExchangeBroker()
+    var sharesClipboard = true {
+        didSet { settings.set(sharesClipboard,forKey:"sharesClipboard"); syncExchange(); onUpdate?() }
+    }
+    private func syncExchange() {
+        guard DesktopBuild.standalone, !isPreview else { return }
+        exchange.setEnabled(ready && sharingEnabled && sharesClipboard)
+    }
     private var macInjector = MacInputInjector()
     private var macInjectorReturnEdge: Edge?
     private var remoteDeviceName: String?
@@ -116,7 +148,10 @@ final class ShareController {
         }
     }
     var isWindowsTarget: Bool { selectedPeer != nil }
-    var targetDisplayName: String { selectedPeer != nil ? (remoteDeviceName ?? selectedPeer?.name ?? "Windows PC") : "Galaxy Tab" }
+    var targetDisplayName: String {
+        if DesktopBuild.standalone || selectedPeer != nil { return remoteDeviceName ?? selectedPeer?.name ?? "Windows PC" }
+        return "Galaxy Tab"
+    }
     private var owner = Ownership()
     private var keyboard = KeyboardState()
     private let trackpad = TrackpadManager()
@@ -156,7 +191,7 @@ final class ShareController {
     private var observations: [NSObjectProtocol] = []
     private var now: Double { ProcessInfo.processInfo.systemUptime }
 
-    init(preview: Bool = false) {
+    init(preview: Bool = false, desktopConfiguredPreview: Bool = true) {
         isPreview = preview
         settings = UserDefaults(suiteName: preview ? "\(DesktopBuild.settingsDomain).preview" : DesktopBuild.settingsDomain)!
         if preview {
@@ -164,7 +199,7 @@ final class ShareController {
             let dell = MacScreen(id: 1002,bounds:Rect(0,0,1920,1080),name:"AW2525HM",widthMM:543,heightMM:302,builtin:false)
             let lg = RemoteMonitor(id:"LG",name:"LG 27GP850",x:0,y:0,width:2560,height:1440,dpi:96,isPrimary:true,model:"27GP850",widthMM:598,heightMM:336)
             cachedScreens = [dell,book]; cachedMacScreen = dell; cachedValidLayout = true
-            remoteMonitors = [lg]; desktopProfile = .external; desktopConfigured = true
+            remoteMonitors = [lg]; desktopProfile = .external; desktopConfigured = desktopConfiguredPreview
             selectedPeer = NetworkPeer(id:"preview",name:"Windows 데스크톱",endpoint:.hostPort(host:"192.168.1.10",port:49200))
             freeArrangement = .desktop(macScreens:cachedScreens,winMonitors:remoteMonitors,profile:.external)
             remoteMonitorTiles = freeArrangement.nodes.compactMap { node in node.winMonitor.map { ($0,node.rect) } }
@@ -222,6 +257,12 @@ final class ShareController {
         netTransport.onMessage = { [weak self] in self?.receive($0) }
         netTransport.onStatus = { [weak self] text in self?.setStatus(text) }
         netTransport.onFailure = { [weak self] text in self?.failed(text) }
+        if settings.object(forKey:"sharesClipboard") != nil { sharesClipboard = settings.bool(forKey:"sharesClipboard") }
+        exchange.onUpdate = { [weak self] in self?.onUpdate?() }
+        netTransport.onExchangeSession = { [weak self] hello, endpoint, fingerprint in
+            guard let self else { return }
+            self.exchange.start(hello:hello,endpoint:endpoint,fingerprint:fingerprint,enabled:self.ready && self.sharingEnabled && self.sharesClipboard)
+        }
         _ = NetworkTransport.startDiscovery { [weak self] peers in
             self?.autoConnectPeersIfDiscovered(peers)
         }
@@ -230,6 +271,7 @@ final class ShareController {
             HandoffTrace.write("warp from=\(from) to=\(to)")
         }
         macInjector.onWarp = { [weak self] from, to in self?.warpMotion.record(from: from, to: to) }
+        macInjector.preparePaste = { [weak self] in self?.exchange.preparePaste() ?? false }
         trackpad.onFrame = { [weak self] frame in
             self?.handleTrackpadFrame(frame)
         }
@@ -319,7 +361,7 @@ final class ShareController {
         if selectedPeer != nil, !remoteMonitors.isEmpty {
             let key = arrangeProfileKey(macScreens: currentScreens, winMonitors: remoteMonitors)
             let validIDs = Set(remoteMonitors.map(\.id))
-            var nextHidden = Set((savedHiddenMonitorIDsByProfile[key] ?? []).filter { validIDs.contains($0) })
+            var nextHidden = DesktopBuild.standalone ? Set<String>() : Set((savedHiddenMonitorIDsByProfile[key] ?? []).filter { validIDs.contains($0) })
             if nextHidden.count >= remoteMonitors.count {
                 if let keep = remoteMonitors.first(where: \.isPrimary)?.id ?? remoteMonitors.first?.id {
                     nextHidden.remove(keep)
@@ -336,7 +378,7 @@ final class ShareController {
                 savedOrigins: activeOrigins,
                 defaultLayout: layout
             )
-            if DesktopBuild.standalone && activeOrigins.isEmpty {
+            if DesktopBuild.standalone {
                 freeArrangement = FreeArrangement.desktop(macScreens: currentScreens, winMonitors: finalWinMonitors, profile: desktopProfile)
             }
             remoteMonitorTiles = freeArrangement.nodes.compactMap { node in
@@ -518,6 +560,7 @@ final class ShareController {
         if selectedPeer != nil { netTransport.setInteractive(on) } else { transport.setInteractive(on) }
     }
     private func stopTransports() {
+        exchange.stop()
         transport.stop()
         netTransport.stop()
     }
@@ -528,7 +571,7 @@ final class ShareController {
         manualStop = false
         lastFailureKind = nil
         enabled = true; ready = false; tabletLocked = false; retryGeneration += 1; reconnectAttempt = 0
-        stableDeviceID = nil
+        stableDeviceID = nil; desktopConfigured = false; desktopIssue = nil; peerDisplayInputs = []
         incomingControl.reconnect()
         remoteMonitors = []
         remoteMonitorTiles = []
@@ -657,6 +700,7 @@ final class ShareController {
     }
 
     private func syncRemoteConfig() {
+        syncExchange()
         guard enabled, ready, selectedPeer != nil else { return }
         var msg: [String: Any] = ["type": "config", "edge": oppositeEdgeName(layout.edge)]
         msg["sharingEnabled"] = sharingEnabled && !applyingProfile
@@ -699,6 +743,7 @@ final class ShareController {
         return true
     }
     func returnToMac(reason: String? = nil, point: Point? = nil, exitDelta: Point? = nil) {
+        if point != nil { exchange.entering() }
         guard !isPreview else { return }
         if macInjector.active {
             let ep = macInjector.epoch
@@ -711,7 +756,7 @@ final class ShareController {
         let exitTabletPoint = tabletPoint
         if wasSharing { HandoffTrace.write("return epoch=\(owner.epoch) from=\(owner.state) reason=\(reason ?? "explicit") native=\(tabletPoint) seq=\(owner.sequence)") }
         if wasSharing { sendTransport(["type":"leave", "epoch":owner.epoch]) }
-        owner.leave(now: now); keyboard.release(); trackpad.resetRemoteState(); buttons = 0; pending.removeAll(); pendingTrackpad.removeAll()
+        owner.leave(now: now); outgoingShortcuts.reset(); keyboard.release(); trackpad.resetRemoteState(); buttons = 0; pending.removeAll(); pendingTrackpad.removeAll()
         fractionX = 0; fractionY = 0; setTransportInteractive(false)
         let restore = point ?? entryPoint ?? macScreen.bounds.center
         capture.release(at:wasSharing ? restore : nil)
@@ -735,12 +780,16 @@ final class ShareController {
         if let reason { setStatus(reason) } else { onUpdate?() }
     }
     private func failed(_ text: String) {
+        exchange.stop()
         guard enabled else { return }
         applyingProfile = false; pendingDesktopProfile = nil; resumingDesktop = false
+        if DesktopBuild.standalone { desktopConfigured = false }
         let lower = text.lowercased()
         lastFailureKind = (lower.contains("무선 디버깅") || lower.contains("adb") || lower.contains("offline") || lower.contains("not found") || lower.contains("no device")) ? "need_adb" : "error"
+        let authenticationStopped = text.contains("연결 키") || text.contains("연결 확인을 취소")
+        if authenticationStopped { enabled = false; retryGeneration += 1 }
         ready = false; returnToMac(); removeTap(); syncWatchdog(); setStatus(text)
-        if text.contains("연결 키") || text.contains("연결 확인을 취소") { return }
+        if authenticationStopped { return }
         guard autoReconnect else { return }
         if let peer = selectedPeer {
             reconnectAttempt += 1; retryGeneration += 1; let retry = retryGeneration
@@ -801,6 +850,15 @@ final class ShareController {
         if let x = (m["x"] as? NSNumber)?.doubleValue, let y = (m["y"] as? NSNumber)?.doubleValue, x.isFinite, y.isFinite {
             tabletPoint = Point(x,y); lastCursorAt = now
         }
+        if DesktopBuild.standalone, ready, !desktopConfigured, !applyingProfile,
+           settings.bool(forKey:"desktopSetup:\(stableDeviceID ?? "")"),
+           let raw = m["profile"] as? String, let reported = DesktopProfile(rawValue:raw),
+           reported == desktopProfile,
+           (reported != .external || (remoteMonitors.count == 1 && workspaceDisplays.hasExternal)),
+           (reported != .laptop || workspaceDisplays.hasBuiltin) {
+            desktopConfigured = true;desktopIssue = nil;resumingDesktop = false
+            rebuildDisplayCache();syncRemoteConfig();setStatus(desktopSummary)
+        }
         let epoch = (m["epoch"] as? NSNumber)?.uint64Value ?? 0
         switch type {
         case "hello":
@@ -817,15 +875,14 @@ final class ShareController {
             syncWatchdog()
             tabletOverlay = m["edgeOverlay"] as? Bool == true
             stableDeviceID = m["deviceId"] as? String
+            peerDisplayInputs = Set((m["displayInputs"] as? [NSNumber] ?? []).map { $0.uint32Value })
             if let name = m["deviceName"] as? String, !name.isEmpty { remoteDeviceName = name }
             syncRemoteConfig()
             let readyText = hasTrackpadPermission ? "준비됨 · 연결된 화면 끝으로 이동하세요" : "준비됨 · 트랙패드 멀티터치를 쓰려면 입력 모니터링 권한을 허용하세요"
             setStatus(hasPermission ? (tabletLocked ? "상대 기기 잠금을 풀면 사용할 수 있습니다" : readyText) : "연결됨 · Mac 손쉬운 사용 권한이 필요합니다")
             if DesktopBuild.standalone { setStatus("연결됨 · 사용할 화면 구성을 선택하고 적용하세요") }
-            if DesktopBuild.standalone, settings.bool(forKey:"desktopSetup:\(stableDeviceID ?? "")") {
-                resumingDesktop = true
-                sendTransport(["type":"displayProbe", "requestId":desktopRequestID])
-            }
+            // The next authenticated state/pong carries Windows' applied profile.
+            // Do not change display modes solely because the network reconnected.
         case "enter":
             guard selectedPeer != nil, sharingEnabled, !applyingProfile,
                   m["source"] as? String == "windows", owner.state != .entering, hasPermission else {
@@ -844,12 +901,12 @@ final class ShareController {
                 .first(where: { $0.macEdge == enterEdge })
                 .flatMap { br in cachedScreens.first(where: { $0.id == br.macScreenID }) }
                 ?? macScreen
+            exchange.entering()
             macInjectorReturnEdge = enterEdge
             macInjector.enter(epoch: epoch, edge: enterEdge, position: pos, screen: targetScreen)
             setTransportInteractive(true); syncWatchdog()
             sendTransport(["type": "entered", "source": "windows", "epoch": epoch])
-            let b = targetScreen.bounds
-            let pt = Point(b.x + b.width * 0.5, b.y + b.height * min(0.95, max(0.05, pos)))
+            let pt = macInjector.position
             transition.returned(screen: targetScreen, edge: enterEdge, point: pt, direction: Point(0, 0))
             setStatus("\(remoteDeviceName ?? "Windows PC")에서 Mac 조작 중 · 화면 끝에서 복귀")
         case "pointer":
@@ -863,7 +920,12 @@ final class ShareController {
             let targetScreen = macInjector.targetScreen.id != 0 ? macInjector.targetScreen : macScreen
             let res = macInjector.handlePointer(dx: dx, dy: dy, newButtons: btns, screen: targetScreen, returnEdge: retEdge,
                                                screens: cachedScreens, bridges: freeArrangement.bridges(), requiresBridge: usingFreeArrangement)
+            if transition.isReceiving {
+                transition.updateReceive(screen:macInjector.targetScreen,point:macInjector.position,direction:Point(dx,dy))
+            }
             if res.exited {
+                transition.dismiss()
+                exchange.leaving()
                 macInjectorReturnEdge = nil
                 sendTransport(["type": "leave", "source": "windows", "epoch": macInjector.epoch,
                                "edge": (res.edge ?? retEdge).rawValue, "position": res.position, "targetMonitor": res.monitorID ?? ""])
@@ -1003,7 +1065,7 @@ final class ShareController {
         if ready && lastReceive > 0 && now - lastReceive > heartbeatTimeout {
             stopTransports(); failed("연결 응답이 없어 다시 연결합니다"); return
         }
-        if ready && tap == nil && hasPermission { installTap(); syncWatchdog(); setStatus("준비됨 · 연결된 화면 끝으로 이동하세요") }
+        if ready && tap == nil && hasPermission { installTap(); syncWatchdog(); setStatus(DesktopBuild.standalone ? desktopSummary : "준비됨 · 연결된 화면 끝으로 이동하세요") }
     }
     private func save() {
         guard !isPreview else { return }
@@ -1059,6 +1121,7 @@ final class ShareController {
             }
             let key = UInt16(e.getIntegerValueField(.keyboardEventKeycode))
             if type == .keyDown && key == 53 && e.flags.contains([.maskControl, .maskAlternate]) {
+                exchange.cancel()
                 returnToMac(reason: "복구 단축키로 Windows 입력 공유를 해제했습니다")
                 return true
             }
@@ -1077,13 +1140,18 @@ final class ShareController {
         let key = UInt16(e.getIntegerValueField(.keyboardEventKeycode))
         if type == .keyDown { localKeys.insert(key) }
         if type == .keyUp { localKeys.remove(key) }
+        if type == .keyDown && key == 53 && e.flags.contains([.maskControl,.maskAlternate]) && exchange.hasPendingOperation {
+            exchange.cancel(); if owner.state == .local { return true }
+        }
         if type == .keyDown && key == 53 && e.flags.contains([.maskControl,.maskAlternate]) && owner.state != .local {
+            exchange.cancel()
             returnToMac(reason:"복구 단축키로 Mac에 돌아왔습니다"); return true
         }
         if gestureTypes.contains(type.rawValue) {
             return owner.state != .local
         }
         guard enabled, ready, sharingEnabled, !applyingProfile else { return false }
+        if owner.state != .remote && owner.state != .entering && exchange.handlePasteEvent(type,e) { return true }
         if owner.state == .entering {
             let trackpadSynthesized = trackpad.isActive(now: now) && [.mouseMoved,.leftMouseDragged,.rightMouseDragged,.otherMouseDragged,.scrollWheel].contains(type)
             if trackpadSynthesized { return true }
@@ -1158,6 +1226,7 @@ final class ShareController {
         switch edge ?? layout.edge { case .left: return -d.x; case .right: return d.x; case .top: return -d.y; case .bottom: return d.y }
     }
     private func commitEnterFree(at p: Point, macScreen: MacScreen, bridge: EdgeBridge, winPoint: Point, flags: CGEventFlags) -> Bool {
+        exchange.leaving()
         if macInjector.active { returnToMac() }
         let epoch = owner.enter(now: now); entryFlags = flags; pending.removeAll(); pendingTrackpad.removeAll()
         lastRemoteMacScreenID = macScreen.id
@@ -1185,6 +1254,7 @@ final class ShareController {
         onUpdate?(); return true
     }
     private func commitEnter(at p:Point,target:Point,delta d:Point,flags:CGEventFlags) -> Bool {
+        exchange.leaving()
         if selectedPeer != nil, macInjector.active { returnToMac() }
         let epoch = owner.enter(now:now); entryFlags = flags; pending.removeAll(); pendingTrackpad.removeAll()
         syncTrackpadMode(); syncWatchdog()
@@ -1320,8 +1390,17 @@ final class ShareController {
         var m:UInt8 = 0
         if flags.contains(.maskControl) { m |= 1 }; if flags.contains(.maskShift) { m |= 2 }
         if flags.contains(.maskAlternate) { m |= 4 }
+        if DesktopBuild.standalone {
+            if flags.contains(.maskCommand) { m |= 8 }
+            return outgoingShortcuts.macToWindows(m,tab:tab,enabled:commandAsControl)
+        }
         if flags.contains(.maskCommand) { m |= commandAsControl ? (tab ? 4 : 1) : 8 }
         return m
+    }
+    func retryDesktopConnection() {
+        guard selectedPeer != nil else{return}
+        if enabled {stop()}
+        start()
     }
     func configureDesktopOptions(switchInput: Bool, followInput: Bool) {
         switchMonitorInput = switchInput; followMonitorInput = followInput
@@ -1333,13 +1412,23 @@ final class ShareController {
         guard !isPreview else { setStatus("미리보기 · 화면 구성은 변경하지 않습니다"); return }
         guard selectedPeer != nil, ready else { setStatus("Windows PC에 먼저 연결하세요"); return }
         guard !applyingProfile else { return }
-        if profile == .laptop && !workspaceDisplays.hasBuiltin { setStatus("맥북 화면을 열거나 ‘Dell에서 Mac 사용’을 선택하세요"); return }
+        if desktopConfigured && profile == desktopProfile && desktopIssue == nil &&
+            (profile != .external || remoteMonitors.count == 1) && !(switchInputOverride ?? switchMonitorInput) {
+            syncRemoteConfig();setStatus(desktopSummary);return
+        }
+        if profile == .laptop && !workspaceDisplays.hasBuiltin { desktopIssue = "맥북 화면을 열거나 Dell을 Mac에서 사용하도록 선택하세요"; setStatus(desktopIssue!); return }
+        if (switchInputOverride ?? switchMonitorInput) && !peerDisplayInputs.contains(macInputSource) {
+            desktopIssue = "자동 입력 전환을 쓰려면 Windows 에이전트도 0.2.2로 업데이트하세요. 수동 전환은 자동 전환을 끄고 사용할 수 있습니다."
+            setStatus(desktopIssue!); return
+        }
+        desktopIssue = nil
         returnToMac()
-        let shared = remoteMonitors.first { $0.model.localizedCaseInsensitiveContains("AW2525HM") }
+        let named = remoteMonitors.filter { ($0.model + " " + $0.name).localizedCaseInsensitiveContains("AW2525HM") }
+        let fullHD = remoteMonitors.filter { $0.width == 1920 && $0.height == 1080 }
+        let shared = named.count == 1 ? named[0] : (fullHD.count == 1 ? fullHD[0] : nil)
         let sharedID = shared.map { $0.devicePath.isEmpty ? $0.id : $0.devicePath }
             ?? settings.string(forKey: "sharedWindowsMonitor")
-            ?? activeTargetMonitor.map { $0.devicePath.isEmpty ? $0.id : $0.devicePath }
-            ?? ""
+            ?? "AW2525HM"
         if !sharedID.isEmpty { settings.set(sharedID, forKey: "sharedWindowsMonitor") }
         do {
             if profile == .external { try workspaceDisplays.apply(profile) }
@@ -1348,11 +1437,13 @@ final class ShareController {
         let request = desktopRequestID
         syncRemoteConfig()
         sendTransport(["type": "displayProfile", "requestId": request, "profile": profile.rawValue,
-                       "sharedMonitor": sharedID, "switchInput": switchInputOverride ?? switchMonitorInput])
+                       "sharedMonitor": sharedID, "inputSource":macInputSource, "switchInput": switchInputOverride ?? switchMonitorInput])
         setStatus("화면 구성을 전환하는 중…")
         DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
             guard let self, self.applyingProfile, self.desktopRequestID == request else { return }
-            self.setStatus("화면 구성 응답을 기다리는 중입니다. 실제 모니터 입력을 확인하세요")
+            self.applyingProfile = false; self.pendingDesktopProfile = nil; self.desktopConfigured = false
+            self.desktopIssue = "Windows에서 화면 구성 응답을 받지 못했습니다. 에이전트를 확인하고 다시 시작하세요."
+            self.syncRemoteConfig(); self.setStatus(self.desktopIssue!)
         }
     }
     private func desktopProfileReply(_ message: [String: Any]) {
@@ -1360,12 +1451,13 @@ final class ShareController {
               let pending = pendingDesktopProfile else { return }
         applyingProfile = false; pendingDesktopProfile = nil
         guard message["success"] as? Bool == true else {
+            desktopIssue = message["message"] as? String ?? "화면 구성을 적용하지 못했습니다"
             try? workspaceDisplays.apply(desktopProfile)
             syncRemoteConfig(); setStatus(message["message"] as? String ?? "화면 구성을 적용하지 못했습니다")
             return
         }
         do { try workspaceDisplays.apply(pending) }
-        catch { setStatus("Windows 구성은 적용됐지만 Mac 화면 배치를 확인해야 합니다: \(error.localizedDescription)"); return }
+        catch { desktopIssue = "Mac 화면 배치를 적용하지 못했습니다: \(error.localizedDescription)"; setStatus(desktopIssue!); return }
         desktopProfile = pending
         desktopConfigured = true
         settings.set(true,forKey:"desktopSetup:\(stableDeviceID ?? "")")
@@ -1384,7 +1476,7 @@ final class ShareController {
         guard resume || followMonitorInput else { return }
         guard message["success"] as? Bool == true,
               let input = (message["inputSource"] as? NSNumber)?.uint32Value,
-              let profile = DesktopProfile.forInput(input,hasBuiltin:workspaceDisplays.hasBuiltin,independent:desktopProfile == .independent) else {
+              let profile = DesktopProfile.forInput(input,hasBuiltin:workspaceDisplays.hasBuiltin,independent:desktopProfile == .independent,macInput:macInputSource) else {
             if resume { setStatus("연결됨 · 모니터 입력을 자동 조회할 수 없어 화면 구성을 직접 선택해야 합니다") }
             return
         }

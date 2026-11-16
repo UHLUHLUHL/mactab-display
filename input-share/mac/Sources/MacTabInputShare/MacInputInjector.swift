@@ -27,7 +27,11 @@ final class MacInputInjector {
     private var exitAccum = 0.0
     private var prevKeyReport: [UInt8] = Array(repeating: 0, count: 8)
     private var lastCommandAsControl = true
-    var hasHeldInput: Bool { active && (buttons != 0 || prevKeyReport.contains { $0 != 0 }) }
+    private var shortcuts = DesktopShortcutMapping()
+    var position: Point { cursor }
+    private var pasteGate = PasteShortcutGate()
+    var hasHeldInput: Bool { active && (buttons != 0 || pasteGate.isHeld || prevKeyReport.contains { $0 != 0 }) }
+    var preparePaste: (() -> Bool)?
 
     func enter(epoch: UInt64, edge: Edge, position: Double, screen: MacScreen) {
         releaseAllKeys()
@@ -86,7 +90,7 @@ final class MacInputInjector {
         let returnEdge = bridge?.macEdge ?? returnEdge
 
         // Check if pushing past the returnEdge when no buttons are held
-        if newButtons == 0 && buttons == 0 && prevKeyReport.allSatisfy({ $0 == 0 }) && ((!requiresBridge && bridges.isEmpty) || bridge != nil) {
+        if newButtons == 0 && buttons == 0 && !pasteGate.isHeld && prevKeyReport.allSatisfy({ $0 == 0 }) && ((!requiresBridge && bridges.isEmpty) || bridge != nil) {
             let atEdge: Bool
             let outward: Double
             let pos: Double
@@ -171,13 +175,19 @@ final class MacInputInjector {
     func handleKeyboardReport(_ rawReport: [Int], commandAsControl: Bool, repeatUsage: Int = 0) {
         guard active, rawReport.count >= 8 else { return }
         lastCommandAsControl = commandAsControl
-        let next = rawReport.prefix(8).map { UInt8(clamping: $0) }
-        applyKeyboardDiff(from: prevKeyReport, to: Array(next), commandAsControl: commandAsControl)
+        var next = rawReport.prefix(8).map { UInt8(clamping: $0) }
+        let pasteModifiers: UInt8 = commandAsControl ? 0x11 : 0x88
+        let prepare = preparePaste
+        next = pasteGate.filter(next,modifierMask:pasteModifiers) { prepare?() ?? false }
+        let remapped = DesktopBuild.standalone
+        if remapped {next = shortcuts.windowsToMac(Array(next),enabled:commandAsControl)}
+        lastCommandAsControl = remapped ? false : commandAsControl
+        applyKeyboardDiff(from: prevKeyReport, to: Array(next), commandAsControl: lastCommandAsControl)
         prevKeyReport = Array(next)
         if repeatUsage > 1, repeatUsage < 256, next.dropFirst(2).contains(UInt8(repeatUsage)),
            let key = Self.hidToMacKeyCode[UInt8(repeatUsage)] {
             let event = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true)
-            event?.flags = flagsForModifierByte(next[0], commandAsControl: commandAsControl)
+            event?.flags = flagsForModifierByte(next[0], commandAsControl: lastCommandAsControl)
             event?.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
             event?.setIntegerValueField(.eventSourceUserData, value: Self.injectedUserData)
             event?.post(tap: .cghidEventTap)
@@ -276,6 +286,8 @@ final class MacInputInjector {
     }
 
     private func releaseAllKeys() {
+        shortcuts.reset()
+        pasteGate.reset()
         let zero = Array(repeating: UInt8(0), count: 8)
         if prevKeyReport != zero {
             applyKeyboardDiff(from: prevKeyReport, to: zero, commandAsControl: lastCommandAsControl)

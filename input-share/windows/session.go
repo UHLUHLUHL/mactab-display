@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/subtle"
 	"fmt"
+	"log"
 	"math"
 	"net"
 	"time"
@@ -13,6 +14,7 @@ type receivedMessage struct {
 	err     error
 }
 type desktopSession struct {
+	pasteGate         pasteShortcutGate
 	probeBusy         bool
 	cfg               sessionConfig
 	writer            *sessionWriter
@@ -49,6 +51,12 @@ func runSession(raw net.Conn, cfg sessionConfig, hook *MouseHook, keyboard *Keyb
 	if err != nil {
 		return
 	}
+	if hello.Type == "exchange.connect" {
+		if cfg.exchange != nil {
+			cfg.exchange.attach(raw, lines, hello)
+		}
+		return
+	}
 	if hello.Type != "hello" || hello.Protocol != desktopProtocol {
 		_ = raw.SetWriteDeadline(time.Now().Add(time.Second))
 		_ = lines.Send(Message{Type: "rejected", Reason: "desktop_update_required", Protocol: desktopProtocol})
@@ -78,9 +86,16 @@ func runSession(raw net.Conn, cfg sessionConfig, hook *MouseHook, keyboard *Keyb
 		detectors: map[string]*EdgePushDetector{}, fallback: NewEdgePushDetector(cfg.macEdge, 28), sharing: true}
 	defer func() { s.reset(); hook.SetAllowedRects(nil) }()
 	s.refreshScreens()
-	writer.send(Message{Type: "hello", Protocol: desktopProtocol, DeviceID: cfg.deviceID, DeviceName: cfg.deviceName,
+	welcome := Message{Type: "hello", Protocol: desktopProtocol, DeviceID: cfg.deviceID, DeviceName: cfg.deviceName,
 		NativeCursor: true, Width: float64(s.screen.Width), Height: float64(s.screen.Height), DPI: s.screen.DPI,
-		Elevated: cfg.elevated, Monitors: s.monitors})
+		Elevated: cfg.elevated, Monitors: s.monitors, DisplayInputs: []uint32{0x0f, 0x11, 0x12}}
+	if cfg.exchange != nil && hello.DeviceID != "" {
+		lease := cfg.exchange.begin(hello.DeviceID, cfg.deviceID)
+		defer func() { s.reset(); lease.close() }()
+		welcome.ExchangeSession = lease.id
+		welcome.ExchangeToken = lease.token
+	}
+	writer.send(welcome)
 	incoming := make(chan receivedMessage, 32)
 	finished := make(chan struct{})
 	defer close(finished)
@@ -102,6 +117,11 @@ func runSession(raw net.Conn, cfg sessionConfig, hook *MouseHook, keyboard *Keyb
 	tick := time.NewTicker(25 * time.Millisecond)
 	defer tick.Stop()
 	lastReceive, lastPing, lastDisplay := time.Now(), time.Now(), time.Now()
+	// Windows may re-enable the Dell after the external profile disabled it
+	// (hot-plug when the Dell input changes, sleep/wake). Re-disable it after
+	// the topology settles, a bounded number of times.
+	var enforceAt time.Time
+	var budget enforceBudget
 	for {
 		select {
 		case <-writer.done:
@@ -142,6 +162,17 @@ func runSession(raw net.Conn, cfg sessionConfig, hook *MouseHook, keyboard *Keyb
 			}
 			s.receive(r.message, time.Now())
 		case reply := <-workspaceReplies:
+			if reply.Type == "displayEnforce" {
+				// Internal watcher result; the Mac learns the new monitor list
+				// from the regular state message.
+				s.workspaceBusy = false
+				if reply.Message != "" {
+					log.Printf("display watcher: %s", reply.Message)
+				}
+				s.refreshScreens()
+				writer.send(s.state("state"))
+				continue
+			}
 			if reply.Type == "displayProbe" {
 				s.probeBusy = false
 			} else {
@@ -154,9 +185,15 @@ func runSession(raw net.Conn, cfg sessionConfig, hook *MouseHook, keyboard *Keyb
 			writer.send(reply)
 
 		case <-keyboard.EmergencyEvents():
+			if cfg.exchange != nil {
+				go cfg.exchange.cancel()
+			}
 			s.revoke("emergency_return", "", 0.5)
 		case k := <-keyboard.Events():
 			if k.EmergencyReturn {
+				if cfg.exchange != nil {
+					go cfg.exchange.cancel()
+				}
 				s.revoke("emergency_return", "", 0.5)
 				continue
 			}
@@ -199,7 +236,34 @@ func runSession(raw net.Conn, cfg sessionConfig, hook *MouseHook, keyboard *Keyb
 				if s.refreshScreens() {
 					s.revoke("display_changed", "", 0.5)
 					writer.send(s.state("state"))
+					if needsDisplayEnforce(cfg.workspace, s.monitors) {
+						enforceAt = now.Add(1500 * time.Millisecond)
+					}
 				}
+			}
+			if !enforceAt.IsZero() && now.After(enforceAt) && !s.workspaceBusy {
+				enforceAt = time.Time{}
+				if !needsDisplayEnforce(cfg.workspace, s.monitors) {
+					continue
+				}
+				if !budget.allow(now, 3, time.Minute) {
+					log.Printf("display watcher: Windows keeps re-enabling the shared monitor; leaving it for a manual re-apply")
+					continue
+				}
+				s.revoke("display_configuration", "", 0.5)
+				s.workspaceBusy = true
+				go func() {
+					response := Message{Type: "displayEnforce"}
+					if changed, err := cfg.workspace.enforce(); err != nil {
+						response.Message = "re-disable failed: " + err.Error()
+					} else if changed {
+						response.Message = "shared monitor was re-enabled by Windows; disabled it again"
+					}
+					select {
+					case workspaceReplies <- response:
+					case <-finished:
+					}
+				}()
 			}
 		}
 	}
@@ -226,6 +290,7 @@ func (s *desktopSession) refreshScreens() bool {
 	return changed
 }
 func (s *desktopSession) reset() {
+	s.pasteGate = pasteShortcutGate{}
 	s.hook.SetCapturing(false, 0, 0)
 	s.keyboard.SetCapturing(false)
 	if s.buttons != 0 {
@@ -242,6 +307,9 @@ func (s *desktopSession) reset() {
 	s.detectors = map[string]*EdgePushDetector{}
 }
 func (s *desktopSession) revoke(reason, edge string, position float64) {
+	if reason == "edge_return" && s.cfg.exchange != nil {
+		s.cfg.exchange.leaving()
+	}
 	phase, epoch := s.owner.phase, s.owner.epoch
 	source := "windows"
 	if phase == receivingFromPeer {
@@ -286,6 +354,9 @@ func (s *desktopSession) receive(m Message, now time.Time) {
 			s.writer.send(Message{Type: "rejected", Source: "mac", Epoch: m.Epoch, Reason: "entry_unavailable"})
 			return
 		}
+		if s.cfg.exchange != nil {
+			s.cfg.exchange.entering()
+		}
 		s.reset()
 		s.configure(m)
 		if !s.owner.accept(m.Epoch) {
@@ -329,6 +400,7 @@ func (s *desktopSession) receive(m Message, now time.Time) {
 				}
 				next[i] = byte(v)
 			}
+			next = s.pasteGate.filter(next, func() bool { return s.cfg.exchange != nil && s.cfg.exchange.paste(exchangePasteTarget()) })
 			s.injectKeys(next)
 			s.keys = next
 			if m.RepeatUsage > 1 && m.RepeatUsage < 256 && containsUsage(next, byte(m.RepeatUsage)) {
@@ -346,6 +418,9 @@ func (s *desktopSession) receive(m Message, now time.Time) {
 		wasSending := s.owner.phase == sendingToPeer || s.owner.phase == enteringPeer
 		s.reset()
 		if wasSending {
+			if s.cfg.exchange != nil && (m.Type == "leave" || m.Reason == "edge_return") {
+				s.cfg.exchange.entering()
+			}
 			target := s.target
 			if m.TargetMonitor != "" {
 				target = m.TargetMonitor
@@ -382,6 +457,9 @@ func (s *desktopSession) physical(e MouseHookEvent, now time.Time) {
 	if s.owner.phase == enteringPeer {
 		return
 	}
+	if s.owner.phase == receivingFromPeer && (s.buttons != 0 || s.keys != ([8]byte{}) || s.pasteGate.held) {
+		return
+	}
 	if s.owner.phase != sendingToPeer {
 		if now.Before(s.cooldown) || e.Kind != "move" || e.Blocked || PhysicalInputHeld() || s.keyboard.HasPressed() {
 			return
@@ -394,6 +472,9 @@ func (s *desktopSession) physical(e MouseHookEvent, now time.Time) {
 			s.revoke("physical_handoff", edge, pos)
 		}
 		epoch := s.owner.begin(now)
+		if s.cfg.exchange != nil {
+			s.cfg.exchange.leaving()
+		}
 		s.writer.send(Message{Type: "enter", Source: "windows", Epoch: epoch, Edge: edge, Position: pos, TargetScreen: screen})
 		return
 	}
@@ -488,7 +569,7 @@ func (s *desktopSession) pointer(m Message, now time.Time) {
 		ax, ay = x, y
 	}
 	nx, ny := s.screen.ToNormalized(ax, ay)
-	if before && s.buttons == 0 && s.keys == ([8]byte{}) {
+	if before && s.buttons == 0 && !s.pasteGate.held && s.keys == ([8]byte{}) {
 		type candidate struct {
 			edge   string
 			amount float64
@@ -568,4 +649,10 @@ func containsUsage(report [8]byte, usage byte) bool {
 		}
 	}
 	return false
+}
+
+// needsDisplayEnforce is a cheap pre-check before touching CCD: the external
+// profile leaves exactly one Windows monitor.
+func needsDisplayEnforce(w *workspaceManager, monitors []MonitorInfo) bool {
+	return w != nil && w.currentProfile() == "external" && len(monitors) > 1
 }

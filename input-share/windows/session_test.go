@@ -14,6 +14,32 @@ type writeObservation struct {
 	pointer chan struct{}
 }
 
+func TestPhysicalMouseCannotStealHeldIncomingInput(t *testing.T) {
+	for _, kind := range []string{"key", "button", "deferred-paste"} {
+		t.Run(kind, func(t *testing.T) {
+			s := &desktopSession{sharing: true, owner: controlOwner{phase: receivingFromPeer, epoch: 1},
+				hook: NewMouseHook(), keyboard: NewKeyboardHook(), screen: GetVirtualScreen(), monitors: GetMonitors(),
+				fallback: NewEdgePushDetector("left", 28), detectors: map[string]*EdgePushDetector{},
+				writer: &sessionWriter{queue: make(chan Message, 32), done: make(chan struct{})}}
+			if kind == "key" {
+				s.keys[0] = 1
+			}
+			if kind == "button" {
+				s.buttons = 1
+			}
+			if kind == "deferred-paste" {
+				s.pasteGate.held = true
+			}
+			for i := 0; i < 10; i++ {
+				s.physical(MouseHookEvent{Kind: "move", X: 0, Y: 100, DX: -64}, time.Now().Add(time.Duration(i)*time.Millisecond))
+			}
+			if s.owner.phase != receivingFromPeer {
+				t.Fatal("second input set stole held incoming input")
+			}
+		})
+	}
+}
+
 func (w *writeObservation) Write(data []byte) (int, error) {
 	if bytes.Contains(data, []byte(`"type":"pointer"`)) {
 		select {
