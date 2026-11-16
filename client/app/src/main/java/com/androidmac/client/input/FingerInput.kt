@@ -14,8 +14,10 @@ data class Finger(val id: Int, val x: Float, val y: Float)
  * Finger gestures on the Mac screen (protocol §4.6), recognized here and sent as what the Mac
  * should post:
  * - tap: click at the touch-down point (the Mac counts double and triple clicks);
- * - one-finger drag past the touch slop: left-button drag from the touch-down point;
- * - hold [LONG_PRESS_MS] without moving: secondary click;
+ * - one finger moving past the touch slop: a scroll, as on a touch screen (content following the
+ *   finger, gliding on after a flick);
+ * - hold [LONG_PRESS_MS] without moving ([onHold] tells the screen): then moving drags with the left
+ *   button from the touch-down point, lifting without moving is a secondary click;
  * - two fingers: a scroll (content following the fingers, gliding on after a flick) or a pinch,
  *   decided once per gesture by whether the spacing or the midpoint moved more;
  * - two-finger tap: secondary click between the fingers;
@@ -34,6 +36,8 @@ class FingerInput(
     companion object {
         const val LONG_PRESS_MS = 500L
         const val TWO_FINGER_TAP_MS = 300L
+        /** A second finger this soon after the first turns its one-finger scroll into a two-finger gesture. */
+        const val JOIN_MS = 150L
         /** Scroll or pinch is decided once the midpoint or the spacing moved this many slops. */
         const val DECIDE_SLOPS = 2f
         /** A swipe starts once the midpoint moved this many slops. */
@@ -43,12 +47,17 @@ class FingerInput(
         /** No movement for this long before lifting: no glide. */
         const val STILL_US = 50_000L
     }
-    private enum class State { IDLE, ONE, DRAG, TWO, SCROLL, PINCH, MULTI, SWIPE, DONE }
+    /** PAN is a one-finger scroll; HOLD is a still finger past [LONG_PRESS_MS], before it moves or lifts. */
+    private enum class State { IDLE, ONE, PAN, HOLD, DRAG, TWO, SCROLL, PINCH, MULTI, SWIPE, DONE }
 
     var sessionId = 0L
     var configId = 0
     var enabled = false
     var rect = Rect(0f, 0f, 1f, 1f)
+    /** A finger reached the hold; called on the UI thread. */
+    var onHold: () -> Unit = {}
+    /** Where the held finger is (view pixels) while holding or dragging after a hold, else null. */
+    val holdPoint: Pair<Float, Float>? get() = if (state == State.HOLD || state == State.DRAG) Pair(lastX, lastY) else null
     private var state = State.IDLE
     private var tracked = -1           // pointer id of a one-finger gesture
     private var downX = 0f; private var downY = 0f
@@ -79,7 +88,7 @@ class FingerInput(
     private fun end(timeUs: Long, moving: Boolean) {
         when (state) {
             State.DRAG -> out(InputPacket.TOUCH_CANCEL, timeUs, lastX, lastY)
-            State.SCROLL -> {
+            State.SCROLL, State.PAN -> {
                 val (vx, vy) = if (moving) velocity(timeUs) else Pair(0f, 0f)
                 outMove(InputPacket.TOUCH_SCROLL, timeUs, lastX, lastY, vx, vy, InputPacket.SCROLL_ENDED)
             }
@@ -114,20 +123,22 @@ class FingerInput(
                 val t = token
                 later(LONG_PRESS_MS) {
                     if (t == token && state == State.ONE && enabled && !penNear(timeUs + LONG_PRESS_MS * 1000)) {
-                        out(InputPacket.TOUCH_RIGHT_CLICK, timeUs + LONG_PRESS_MS * 1000, downX, downY); state = State.DONE
+                        state = State.HOLD; lastX = downX; lastY = downY; onHold()
                     }
                 }
             }
             MotionEvent.ACTION_POINTER_DOWN -> when {
-                fingers.size >= 3 && state in setOf(State.ONE, State.TWO, State.SCROLL, State.PINCH) -> {
+                fingers.size >= 3 && state in setOf(State.ONE, State.PAN, State.HOLD, State.TWO, State.SCROLL, State.PINCH) -> {
                     token++
                     end(timeUs, moving = false)
                     state = State.MULTI
                     centroid(fingers).let { (x, y) -> downX = x; downY = y; lastX = x; lastY = y }
                 }
                 fingers.size >= 3 && state in setOf(State.MULTI, State.SWIPE) -> rebase(fingers)
-                fingers.size == 2 && state == State.ONE -> {
+                fingers.size == 2 && (state == State.ONE || state == State.HOLD ||
+                    (state == State.PAN && timeUs - downUs <= JOIN_MS * 1000)) -> {
                     token++ // no long press
+                    end(timeUs, moving = false) // a one-finger scroll that a pinch began with
                     state = State.TWO; downUs = timeUs
                     centroid(fingers).let { (x, y) -> downX = x; downY = y; lastX = x; lastY = y }
                     spread0 = spread(fingers); lastSpread = spread0
@@ -140,6 +151,8 @@ class FingerInput(
                     state = State.DONE
                 }
                 State.SCROLL, State.PINCH, State.SWIPE -> { end(timeUs, moving = true); state = State.DONE }
+                State.PAN -> if (goneId == tracked) { end(timeUs, moving = true); state = State.DONE }
+                State.HOLD -> if (goneId == tracked) state = State.DONE
                 State.MULTI -> if (fingers.size - 1 < 3) state = State.DONE else rebase(fingers.filter { it.id != goneId })
                 State.DRAG -> if (goneId == tracked) { out(InputPacket.TOUCH_LEFT_UP, timeUs, lastX, lastY); state = State.DONE }
                 else -> Unit
@@ -151,8 +164,9 @@ class FingerInput(
                         out(InputPacket.TOUCH_LEFT_DOWN, downUs, downX, downY)
                         out(InputPacket.TOUCH_LEFT_UP, timeUs, downX, downY)
                     }
+                    State.HOLD -> out(InputPacket.TOUCH_RIGHT_CLICK, timeUs, downX, downY)
                     State.DRAG -> fingers.firstOrNull { it.id == tracked }?.let { out(InputPacket.TOUCH_LEFT_UP, timeUs, it.x, it.y) }
-                    State.SCROLL, State.PINCH, State.SWIPE -> end(timeUs, moving = true)
+                    State.SCROLL, State.PAN, State.PINCH, State.SWIPE -> end(timeUs, moving = true)
                     else -> Unit
                 }
                 state = State.IDLE
@@ -166,8 +180,20 @@ class FingerInput(
             State.ONE -> {
                 val f = fingers.firstOrNull { it.id == tracked } ?: return
                 if (hypot(f.x - downX, f.y - downY) > slopPx) {
-                    token++
-                    out(InputPacket.TOUCH_LEFT_DOWN, downUs, downX, downY)
+                    token++ // no long press
+                    outMove(InputPacket.TOUCH_SCROLL, timeUs, f.x, f.y, f.x - downX, f.y - downY, InputPacket.SCROLL_BEGAN)
+                    state = State.PAN; lastX = f.x; lastY = f.y
+                    track.clear(); sample(timeUs, f.x, f.y)
+                }
+            }
+            State.PAN -> fingers.firstOrNull { it.id == tracked }?.let {
+                if (it.x != lastX || it.y != lastY) outMove(InputPacket.TOUCH_SCROLL, timeUs, it.x, it.y, it.x - lastX, it.y - lastY, InputPacket.SCROLL_CHANGED)
+                lastX = it.x; lastY = it.y; sample(timeUs, it.x, it.y)
+            }
+            State.HOLD -> {
+                val f = fingers.firstOrNull { it.id == tracked } ?: return
+                if (hypot(f.x - downX, f.y - downY) > slopPx) {
+                    out(InputPacket.TOUCH_LEFT_DOWN, timeUs, downX, downY)
                     out(InputPacket.TOUCH_LEFT_DRAG, timeUs, f.x, f.y)
                     state = State.DRAG; lastX = f.x; lastY = f.y
                 }

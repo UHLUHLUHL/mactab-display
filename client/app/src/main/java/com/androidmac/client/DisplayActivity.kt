@@ -46,6 +46,7 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
     private companion object {
         const val KEEP_PANEL_RATE = true
         const val PANEL_TICK_MS = 160L
+        const val RING_IN_MS = 180L
     }
     private lateinit var panelTick: View
     private var tickOn = false
@@ -149,6 +150,7 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
         // view ignores it.
         pad.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER)
         session = DisplaySession(this, this).also {
+            it.finger.onHold = { pad.held() }
             it.start(intent.getStringExtra("host") ?: "", intent.getIntExtra("port", 9000), intent.getStringExtra("name") ?: "")
         }
     }
@@ -258,8 +260,29 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
     private inner class PadView : View(this@DisplayActivity) {
         var area: Rect? = null
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(70, 70, 74); strokeWidth = 2f; style = Paint.Style.STROKE }
+        /** The hold ring: drawn under the finger from the hold until it lifts, growing in over [RING_IN_MS]. */
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.STROKE }
+        private val ringFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(40, 255, 255, 255) }
+        private var ringSince = 0L
+        private var ringShown = false
+        fun held() {
+            ringSince = android.os.SystemClock.uptimeMillis(); ringShown = true
+            performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+            postInvalidateOnAnimation()
+        }
         override fun onDraw(canvas: Canvas) {
             area?.let { canvas.drawColor(Color.rgb(8, 8, 9)); canvas.drawRect(it.x + 1, it.y + 1, it.x + it.width - 1, it.y + it.height - 1, paint) }
+            val p = session?.finger?.holdPoint
+            ringShown = p != null
+            if (p == null) return
+            val t = ((android.os.SystemClock.uptimeMillis() - ringSince) / RING_IN_MS.toFloat()).coerceIn(0f, 1f)
+            val e = 1f - (1f - t) * (1f - t) * (1f - t) // ease out
+            val r = resources.displayMetrics.density * (20f + 8f * e)
+            ringPaint.strokeWidth = resources.displayMetrics.density * 2f
+            ringPaint.alpha = (200 * e).toInt(); ringFill.alpha = (40 * e).toInt()
+            canvas.drawCircle(p.first, p.second, r, ringFill)
+            canvas.drawCircle(p.first, p.second, r, ringPaint)
+            if (t < 1f) postInvalidateOnAnimation()
         }
         @SuppressLint("ClickableViewAccessibility")
         override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -267,6 +290,7 @@ class DisplayActivity : AppCompatActivity(), DisplaySession.Listener {
             val s = session ?: return false
             var handled = false
             s.batchInput { handled = s.pen.onEvent(event) || (s.finger.enabled && s.finger.onEvent(event)) }
+            if (ringShown || s.finger.holdPoint != null) invalidate()
             if (layoutDeferred && s.pen.contact != true) layoutConfig()
             return handled
         }

@@ -40,12 +40,50 @@ class FingerInputTest {
         assertEquals(2, log().size)
     }
 
-    @Test fun dragStartsAtTouchDownPoint() {
+    @Test fun oneFingerMoveScrollsAndGlides() {
+        f.process(ACTION_DOWN, one(500f, 100f), -1, 0)
+        f.process(ACTION_MOVE, one(500f, 105f), -1, 5_000) // within slop: nothing yet
+        f.process(ACTION_MOVE, one(500f, 150f), -1, 20_000)
+        f.process(ACTION_MOVE, one(500f, 170f), -1, 30_000)
+        f.process(ACTION_UP, one(500f, 170f), -1, 40_000)
+        // 20 px per 10 ms = 2000 px/s, 4 heights of the 500 px area per second.
+        assertEquals(listOf("scroll1:0,100", "scroll2:0,40", "scroll3:0,4000"), log())
+        deferred.forEach { it() } // the long press timer is stale
+        assertEquals(3, log().size)
+    }
+
+    @Test fun holdThenMoveDragsFromTouchDownPoint() {
+        var held = 0
+        f.onHold = { held++ }
         f.process(ACTION_DOWN, one(100f, 100f), -1, 0)
-        f.process(ACTION_MOVE, one(130f, 100f), -1, 10_000)
-        f.process(ACTION_MOVE, one(200f, 100f), -1, 20_000)
-        f.process(ACTION_UP, one(200f, 100f), -1, 30_000)
+        f.process(ACTION_MOVE, one(104f, 100f), -1, 200_000) // within slop
+        deferred.single()()
+        assertEquals(1, held)
+        assertEquals(Pair(100f, 100f), f.holdPoint)
+        f.process(ACTION_MOVE, one(130f, 100f), -1, 600_000)
+        f.process(ACTION_MOVE, one(200f, 100f), -1, 620_000)
+        assertEquals(Pair(200f, 100f), f.holdPoint)
+        f.process(ACTION_UP, one(200f, 100f), -1, 640_000)
         assertEquals(listOf("down@100,200", "drag@130,200", "drag@200,200", "up@200,200"), log())
+        assertEquals(null, f.holdPoint)
+    }
+
+    @Test fun secondFingerSoonAfterAOneFingerScrollPinches() {
+        f.process(ACTION_DOWN, one(435f, 250f), -1, 0)
+        f.process(ACTION_MOVE, one(415f, 250f), -1, 40_000) // past slop: one-finger scroll
+        f.process(ACTION_POINTER_DOWN, pair(480f, 250f, 65f), -1, 60_000)
+        f.process(ACTION_MOVE, pair(480f, 250f, 100f), -1, 80_000)
+        assertEquals(listOf("scroll1:-20,0", "scroll3:0,0", "pinch1:538"), log())
+    }
+
+    @Test fun secondFingerLateInAOneFingerScrollIsIgnored() {
+        f.process(ACTION_DOWN, one(500f, 100f), -1, 0)
+        f.process(ACTION_MOVE, one(500f, 150f), -1, 20_000)
+        f.process(ACTION_POINTER_DOWN, listOf(Finger(0, 500f, 150f), Finger(1, 700f, 150f)), -1, 300_000)
+        f.process(ACTION_MOVE, listOf(Finger(0, 500f, 160f), Finger(1, 700f, 400f)), -1, 310_000)
+        f.process(ACTION_POINTER_UP, listOf(Finger(0, 500f, 160f), Finger(1, 700f, 400f)), 1, 320_000)
+        f.process(ACTION_UP, one(500f, 160f), -1, 600_000)
+        assertEquals(listOf("scroll1:0,100", "scroll2:0,20", "scroll3:0,0"), log())
     }
 
     @Test fun holdIsSecondaryClick() {
@@ -76,14 +114,15 @@ class FingerInputTest {
 
     @Test fun penTakesOverAndReleasesDrag() {
         f.process(ACTION_DOWN, one(100f, 100f), -1, 0)
-        f.process(ACTION_MOVE, one(150f, 100f), -1, 10_000)
+        deferred.single()()
+        f.process(ACTION_MOVE, one(150f, 100f), -1, 600_000)
         pen = true
-        f.process(ACTION_MOVE, one(200f, 100f), -1, 20_000)
-        f.process(ACTION_UP, one(200f, 100f), -1, 30_000)
+        f.process(ACTION_MOVE, one(200f, 100f), -1, 620_000)
+        f.process(ACTION_UP, one(200f, 100f), -1, 630_000)
         assertEquals(listOf("down@100,200", "drag@150,200", "cancel"), log())
         sent.clear()
-        f.process(ACTION_DOWN, one(100f, 100f), -1, 40_000) // pen still near: ignored
-        f.process(ACTION_UP, one(100f, 100f), -1, 50_000)
+        f.process(ACTION_DOWN, one(100f, 100f), -1, 640_000) // pen still near: ignored
+        f.process(ACTION_UP, one(100f, 100f), -1, 650_000)
         assertEquals(emptyList<String>(), log())
     }
 

@@ -6,7 +6,7 @@ Turn your Android tablet into a wireless extended display for macOS, with touch 
 
 - **Wireless Extended Display** — Creates a real macOS virtual display on your Android tablet over WiFi
 - **USB Mode** — Also supports USB connection via ADB reverse forwarding for lower latency
-- **Touch Input** — Tap, drag, scroll, long-press right-click, double-tap on the extended display
+- **Touch Input** — Tap, one-finger scroll, long-press then drag, long-press right-click, double-tap on the extended display
 - **S Pen Pressure** — Samsung S Pen pressure and tilt data mapped to macOS tablet events for drawing apps
 - **Auto Discovery** — mDNS/Bonjour zero-config, Android app finds your Mac automatically
 - **Hardware Encoding** — H.264 via VideoToolbox (Mac) and MediaCodec (Android), low latency
