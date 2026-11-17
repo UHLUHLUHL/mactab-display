@@ -2,6 +2,9 @@ package com.androidmac.client
 
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.os.Bundle
 import android.text.InputType
 import android.view.Gravity
@@ -32,7 +35,13 @@ class MainActivity : AppCompatActivity() {
     private var renderedMode = "display"
     private var discoveryJob: Job? = null
     private lateinit var settings: ClientSettings
-    private val found = LinkedHashMap<String, DiscoveredServer>() // host → Mac, in the order found
+    /**
+     * Mac name → its current address, in the order found. Keyed by name so a Mac that moved networks
+     * (home Wi‑Fi ↔ hotspot) shows once, at its new address, not again beside a stale one.
+     */
+    private val found = LinkedHashMap<String, DiscoveredServer>()
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var currentNetwork: Network? = null
     private var autoTried = false
 
     private fun modeHintText(mode: String) = if (mode == "inputshare") {
@@ -52,8 +61,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun connect(hostname: String, p: Int) {
-        val name = found[hostname]?.name ?: hostname
-        settings.lastMac = found[hostname]?.name ?: settings.lastMac
+        val mac = found.values.firstOrNull { it.host == hostname }
+        val name = mac?.name ?: hostname
+        settings.lastMac = mac?.name ?: settings.lastMac
         val target = if (settings.connectionMode == "inputshare") InputShareActivity::class.java else DisplayActivity::class.java
         startActivity(Intent(this, target).putExtra("host", hostname).putExtra("port", p).putExtra("name", name))
     }
@@ -218,7 +228,9 @@ class MainActivity : AppCompatActivity() {
                                 addView(label("페어링됨", 12f, Palette.MUTED), LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(5f) })
                             }
                         })
-                        addView(label("${mac.host} · ${mac.port}", 13f, Palette.MUTED).tabular().apply { setPadding(0, dp(3f), 0, 0) })
+                        val here = onThisNetwork(mac.host)
+                        val where = when (here) { true -> "이 탭과 같은 네트워크"; false -> "다른 네트워크 · 연결 안 될 수 있음"; null -> null }
+                        addView(label(listOfNotNull(where, "${mac.host}").joinToString(" · "), 13f, Palette.MUTED).tabular().apply { setPadding(0, dp(3f), 0, 0) })
                     }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(14f) })
                     addView(pillButton("연결") { connect(mac.host, mac.port) }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(12f) })
                 })
@@ -230,12 +242,49 @@ class MainActivity : AppCompatActivity() {
         super.onStart()
         val savedMode = settings.connectionMode
         if (savedMode != renderedMode) modeBar.findViewWithTag<View>(savedMode)?.performClick()
+        // A network change drops every Mac found on the old one; the default network callback reports the
+        // current network at once, so the first callback only records it.
+        val cm = getSystemService(ConnectivityManager::class.java)
+        networkCallback = object : ConnectivityManager.NetworkCallback() {
+            override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+                runOnUiThread {
+                    if (networkCallback !== this) return@runOnUiThread
+                    if (currentNetwork != null && currentNetwork != network) { found.clear(); startDiscovery() }
+                    currentNetwork = network; showMacs()
+                }
+            }
+        }.also { runCatching { cm.registerDefaultNetworkCallback(it) } }
+        found.clear()
+        startDiscovery()
+    }
+
+    /** Whether [host] is in a subnet of the tablet's current network; null when that is unknown. */
+    private fun onThisNetwork(host: String): Boolean? {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val lp = cm.getLinkProperties(cm.activeNetwork) ?: return null
+        val target = runCatching { java.net.InetAddress.getByName(host) }.getOrNull() as? java.net.Inet4Address ?: return null
+        val nets = lp.linkAddresses.filter { it.address is java.net.Inet4Address }
+        if (nets.isEmpty()) return null
+        return nets.any { la ->
+            val bits = la.prefixLength
+            val mask = if (bits == 0) 0 else -1 shl (32 - bits)
+            fun v(a: java.net.InetAddress) = java.nio.ByteBuffer.wrap(a.address).int
+            (v(la.address) and mask) == (v(target) and mask)
+        }
+    }
+
+    private fun startDiscovery() {
+        discoveryJob?.cancel()
         showMacs()
         discoveryJob = lifecycleScope.launch {
             try {
                 NsdDiscovery(this@MainActivity).discover().collect { mac ->
-                    found[mac.host] = mac
+                    if (mac.lost) { found.remove(mac.name); showMacs(); return@collect }
+                    // A Mac on two networks at once: keep the address on the tablet's network.
+                    val old = found[mac.name]
+                    if (old == null || old.host == mac.host || onThisNetwork(mac.host) != false || onThisNetwork(old.host) == false) found[mac.name] = mac
                     showMacs()
+                    if (found[mac.name] != mac) return@collect // an address on another network; the kept one stays
                     status.text = ""
                     if (!host.hasFocus() && !port.hasFocus()) { host.setText(mac.host); port.setText(mac.port.toString()) }
                     if (settings.autoConnect && !autoTried && mac.name == settings.lastMac) {
@@ -250,5 +299,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    override fun onStop() { discoveryJob?.cancel(); discoveryJob = null; super.onStop() }
+    override fun onStop() {
+        discoveryJob?.cancel(); discoveryJob = null
+        networkCallback?.let { cb -> runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(cb) } }
+        networkCallback = null; currentNetwork = null
+        super.onStop()
+    }
 }

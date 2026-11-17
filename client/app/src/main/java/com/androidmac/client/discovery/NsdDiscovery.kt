@@ -11,7 +11,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
-data class DiscoveredServer(val name: String, val host: String, val port: Int)
+/** A Mac's service; [lost] means it stopped advertising (only [name] is set then). */
+data class DiscoveredServer(val name: String, val host: String, val port: Int, val lost: Boolean = false)
 
 class NsdDiscovery(context: Context) {
     private val manager = context.getSystemService(NsdManager::class.java)
@@ -36,7 +37,7 @@ class NsdDiscovery(context: Context) {
             override fun onDiscoveryStarted(type: String) = Unit
             override fun onDiscoveryStopped(type: String) = Unit
             override fun onServiceFound(info: NsdServiceInfo) { queue.trySend(info) }
-            override fun onServiceLost(info: NsdServiceInfo) = Unit
+            override fun onServiceLost(info: NsdServiceInfo) { trySend(DiscoveredServer(info.serviceName, "", 0, lost = true)) }
             override fun onStartDiscoveryFailed(type: String, code: Int) { close(IllegalStateException("mDNS: $code")) }
             override fun onStopDiscoveryFailed(type: String, code: Int) = Unit
         }
