@@ -13,7 +13,10 @@ enum ShareError: LocalizedError {
     var errorDescription: String? { if case .message(let s) = self { return s }; return nil }
 }
 
-/// Owns only its helper process and ADB forwarding rule. Never restarts the ADB server.
+/// Owns only its helper process and ADB forwarding rule. Never restarts the shared ADB server: it talks to
+/// a private ADB server on [serverPort] instead, so a shared server that lost the network (seen: one left
+/// running across a network change answered "No route to host" and saw no mDNS services while a fresh one
+/// connected at once) or another tool's state cannot block Input Share. Pairing keys (~/.android) are shared.
 final class ADBTransport {
     var onMessage: (([String: Any]) -> Void)?
     var onFailure: ((String) -> Void)?
@@ -37,6 +40,11 @@ final class ADBTransport {
         if let p = ProcessInfo.processInfo.environment["ADB"] { return URL(fileURLWithPath: p) }
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Android/sdk/platform-tools/adb")
     }
+    /// The private ADB server's port (ADB_SERVER_PORT overrides; the shared server is on 5037).
+    static var serverPort: String { ProcessInfo.processInfo.environment["MACTAB_ADB_SERVER_PORT"] ?? "5047" }
+    /// Stops the private ADB server (on quit); the shared server is left alone.
+    static func stopServer() { _ = try? command(["kill-server"], timeout: 3) }
+    private static var wirelessError: String?
     static var helper: URL? {
         if let p = ProcessInfo.processInfo.environment["INPUT_SHARE_HELPER"] { return URL(fileURLWithPath: p) }
         return Bundle.main.url(forResource: "input-share-helper", withExtension: "jar")
@@ -44,7 +52,115 @@ final class ADBTransport {
     static func devices(completion: @escaping (Result<[TabletDevice], Error>) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result { () -> [TabletDevice] in
-                let output = try command(["devices", "-l"])
+                freshServerOnce()
+                var list = try parseDevices(command(["devices", "-l"]))
+                // ADB's own mDNS discovery can stop seeing a paired tablet after the Mac changes networks
+                // (home Wi‑Fi ↔ hotspot), so its auto-connect never happens although Bonjour still lists
+                // the tablet's wireless debugging service. Connect to it directly then.
+                if !list.contains(where: { $0.model.hasPrefix("SM_X") }) {
+                    if reconnectWireless(known: list) { list = try parseDevices(command(["devices", "-l"])) }
+                    // Bonjour lists the tablet but the Mac cannot reach it: say why instead of "check wireless debugging".
+                    if list.isEmpty, let why = wirelessError { throw ShareError.message(why) }
+                }
+                return list
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    private static var serverChecked = false
+    /// A private server left from an earlier run (the app quit without cleanup, or its bundle was replaced) may
+    /// have lost the network; start each run with one this app started.
+    private static func freshServerOnce() {
+        wirelessLock.lock(); defer { wirelessLock.unlock() }
+        guard !serverChecked, serverPort != "5037" else { return }
+        serverChecked = true
+        _ = try? command(["kill-server"], timeout: 5)
+    }
+
+    private static let wirelessLock = NSLock()
+    private static var lastWirelessTry = Date.distantPast
+    /// Finds paired wireless-debugging services with Bonjour and `adb connect`s them; keeps only Galaxy Tabs.
+    /// At most every 15 s. Returns whether a tablet was connected.
+    private static func reconnectWireless(known: [TabletDevice]) -> Bool {
+        wirelessLock.lock(); defer { wirelessLock.unlock() }
+        guard Date().timeIntervalSince(lastWirelessTry) > 15 else { return false }
+        lastWirelessTry = Date()
+        if connectWireless(known: known) { return true }
+        // A server can lose the network for good while ping and a fresh server reach the tablet (seen twice: the
+        // shared one, and ours after the app bundle that started it was replaced; cause not pinned down). Ours is
+        // private, so restart it once and try again.
+        guard noRoute, serverPort != "5037" else { return false }
+        log("wireless: no route from this server, restarting it")
+        _ = try? command(["kill-server"], timeout: 5)
+        return connectWireless(known: [])
+    }
+
+    private static var noRoute = false
+    private static func connectWireless(known: [TabletDevice]) -> Bool {
+        let dnsSD = URL(fileURLWithPath: "/usr/bin/dns-sd")
+        let browse = run(dnsSD, ["-B", "_adb-tls-connect._tcp", "."], timeout: 2.5)
+        log("wireless: browse \(browse.count) bytes")
+        let instances = Set(matches(#"\bAdd\s+\d+\s+\d+\s+local\.\s+_adb-tls-connect\._tcp\.\s+(\S+)"#, in: browse))
+        var connected = false
+        wirelessError = nil; noRoute = false
+        for instance in instances.sorted() where !known.contains(where: { $0.serial.hasPrefix(instance) }) {
+            let details = run(dnsSD, ["-L", instance, "_adb-tls-connect._tcp", "local."], timeout: 2.5, until: #"can be reached at"#)
+            guard let reach = matches(#"can be reached at ([^\s:]+):(\d+)"#, in: details, groups: 2).first else { continue }
+            let resolved = run(dnsSD, ["-G", "v4", reach[0]], timeout: 2.5, until: #"(?:\d{1,3}\.){3}\d{1,3}"#)
+            let ip = matches(#"\b((?:\d{1,3}\.){3}\d{1,3})\b"#, in: resolved).first ?? reach[0]
+            let endpoint = "\(ip):\(reach[1])"
+            log("wireless: \(instance) → \(endpoint)")
+            let out = (try? command(["connect", endpoint], timeout: 8)) ?? ""
+            log("wireless: connect \(out.trimmingCharacters(in: .whitespacesAndNewlines))")
+            guard out.contains("connected to") else {
+                if out.contains("No route to host") {
+                    noRoute = true
+                    wirelessError = "갤탭(\(ip))에 접근하지 못했습니다 · 시스템 설정 > 개인정보 보호 및 보안 > 로컬 네트워크에서 MacTab Input Share를 켜 주세요"
+                }
+                continue
+            }
+            let model = (try? command(["-s", endpoint, "shell", "getprop", "ro.product.model"], timeout: 4))?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if model.hasPrefix("SM-X") { connected = true } else { _ = try? command(["disconnect", endpoint], timeout: 4) }
+        }
+        return connected
+    }
+
+    private static func log(_ s: String) { if ProcessInfo.processInfo.environment["MACTAB_ADB_DEBUG"] != nil { FileHandle.standardError.write((s + "\n").data(using: .utf8)!) } }
+
+    /// Runs [exe] until it exits, [timeout] passes, or its output matches [until]; returns the output.
+    private static func run(_ exe: URL, _ args: [String], timeout: TimeInterval, until: String? = nil) -> String {
+        let p = Process(); p.executableURL = exe; p.arguments = args
+        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
+        let lock = NSLock(); var text = ""
+        let done = DispatchSemaphore(value: 0)
+        pipe.fileHandleForReading.readabilityHandler = { h in
+            let d = h.availableData
+            lock.lock(); text += String(decoding: d, as: UTF8.self); let t = text; lock.unlock()
+            if d.isEmpty || (until.map { t.range(of: $0, options: .regularExpression) != nil } ?? false) { done.signal() }
+        }
+        p.terminationHandler = { _ in done.signal() }
+        guard (try? p.run()) != nil else { return "" }
+        _ = done.wait(timeout: .now() + timeout)
+        if p.isRunning { p.terminate() }
+        p.waitUntilExit()
+        pipe.fileHandleForReading.readabilityHandler = nil
+        lock.lock(); defer { lock.unlock() }; return text
+    }
+
+    private static func matches(_ pattern: String, in text: String) -> [String] {
+        matches(pattern, in: text, groups: 1).map { $0[0] }
+    }
+    private static func matches(_ pattern: String, in text: String, groups: Int) -> [[String]] {
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let ns = text as NSString
+        return re.matches(in: text, range: NSRange(location: 0, length: ns.length)).map { m in
+            (1...groups).map { ns.substring(with: m.range(at: $0)) }
+        }
+    }
+
+    private static func parseDevices(_ output: String) -> [TabletDevice] {
                 return output.split(separator: "\n").compactMap { line in
                     // ADB uses spaces or tabs; an mDNS serial itself may contain spaces.
                     let text = String(line)
@@ -54,9 +170,6 @@ final class ADBTransport {
                     let model = details.split(separator: " ").first(where: { $0.hasPrefix("model:") })?.dropFirst(6)
                     return TabletDevice(serial: serial, model: String(model ?? "Android"))
                 }
-            }
-            DispatchQueue.main.async { completion(result) }
-        }
     }
 
     /// ADB's mDNS suffix or IP:port may change; never choose a different tablet by model alone.
@@ -98,7 +211,7 @@ final class ADBTransport {
                 self.status("갤탭 입력 장치 준비 중")
                 _ = try Self.command(["-s", target.serial, "push", jar.path, remote])
                 let p = Process(); p.executableURL = Self.adb
-                p.arguments = ["-s", target.serial, "shell", "CLASSPATH=\(remote)", "app_process", "/", "com.mactab.inputshare.Main", name, token]
+                p.arguments = ["-P", Self.serverPort, "-s", target.serial, "shell", "CLASSPATH=\(remote)", "app_process", "/", "com.mactab.inputshare.Main", name, token]
                 let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
                 self.helperProcess = p; self.helperOutput = pipe
                 let ready = ReadySignal()
@@ -219,7 +332,7 @@ final class ADBTransport {
 
     private static func command(_ args: [String], timeout: TimeInterval = 10) throws -> String {
         guard FileManager.default.isExecutableFile(atPath: adb.path) else { throw ShareError.message("ADB 경로를 찾지 못했습니다: \(adb.path)") }
-        let p = Process(); p.executableURL = adb; p.arguments = args
+        let p = Process(); p.executableURL = adb; p.arguments = ["-P", serverPort] + args
         let output = Pipe(); p.standardOutput = output; p.standardError = output
         let deadline = DispatchWorkItem { if p.isRunning { p.terminate() } }
         try p.run(); DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: deadline)

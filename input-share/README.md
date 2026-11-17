@@ -42,7 +42,7 @@ open '.build/MacTab Input Share.app'
 
 사용자가 승인한 ADB shell 권한으로 작은 Java 보조 프로세스를 실행하고 `/dev/uhid`에 가상 키보드·마우스를 만듭니다. APK·접근성 서비스를 설치하거나 루팅하지 않습니다. 화면 회전, 포인터 속도, 키보드 언어 등 Android 전역 설정도 변경하지 않습니다. Android 키보드 설정이 필요할 경우 사용자가 직접 선택해야 합니다.
 
-보조 파일은 세션마다 고유한 `/data/local/tmp/mactab-inputshare-<UUID>.jar`에 복사됩니다. 연결은 localhost의 임의 ADB forward 포트와 세션별 256비트 토큰을 사용합니다. 앱은 자신이 만든 프로세스·forward·임시 파일·시각 효과 레이어만 정리합니다. ADB 서버를 재시작하거나 기존 MacTab 연결을 정리하지 않습니다. 무선 구간의 인증·암호화는 페어링된 무선 ADB가 담당합니다.
+보조 파일은 세션마다 고유한 `/data/local/tmp/mactab-inputshare-<UUID>.jar`에 복사됩니다. 연결은 localhost의 임의 ADB forward 포트와 세션별 256비트 토큰을 사용합니다. 앱은 자신이 만든 프로세스·forward·임시 파일·시각 효과 레이어만 정리합니다. 공용 ADB 서버(5037)를 재시작하거나 기존 MacTab 연결을 정리하지 않습니다. 대신 전용 ADB 서버(포트 5047, `MACTAB_ADB_SERVER_PORT`로 변경)를 쓰고 앱을 끌 때 그 서버만 끕니다. 네트워크를 바꾼 뒤 공용 서버가 네트워크를 잃어 "No route to host"만 내던 경우가 있었기 때문입니다. 전용 서버에 갤탭이 없으면 Bonjour로 페어링된 무선 디버깅 서비스(`_adb-tls-connect._tcp`)를 찾아 직접 `adb connect`하고, Galaxy Tab이 아닌 기기는 다시 끊습니다(15초에 한 번). 무선 구간의 인증·암호화는 페어링된 무선 ADB가 담당합니다.
 
 ## 나중에 기존 작업과 합치기
 

@@ -602,8 +602,10 @@ final class ShareController {
         lastDiscoveredCount = devices.count
         onUpdate?()
     }
+    /// MacTab asked for the Galaxy Tab (the tablet chose Input Share), so the target is the tablet even when
+    /// the last session was with a Windows PC.
     func connectPreferred(preferredModel: String? = nil) {
-        if enabled && ready {
+        if enabled && ready && selectedPeer == nil {
             lastFailureKind = nil
             onUpdate?()
             return
@@ -636,6 +638,7 @@ final class ShareController {
                 } else {
                     self.selectedDevice = list.first(where: { $0.model.hasPrefix("SM_X") }) ?? list[0]
                 }
+                self.selectedPeer = nil // otherwise start() reconnects the stored Windows PC
                 self.start()
             }
         }

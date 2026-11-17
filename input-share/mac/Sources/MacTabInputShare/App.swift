@@ -100,7 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows:Bool)->Bool {showWindow();return true}
     @objc func stop() { controller.stop() }
     @objc func quit() { controller.stop(); controller.restoreLocalDesktop(); if !DesktopBuild.standalone { hostBridge.markStopped() }; NSApp.terminate(nil) }
-    func applicationWillTerminate(_ notification: Notification) { controller.stop(); controller.restoreLocalDesktop(); if !DesktopBuild.standalone { hostBridge.markStopped() } }
+    func applicationWillTerminate(_ notification: Notification) { controller.stop(); controller.restoreLocalDesktop(); ADBTransport.stopServer(); if !DesktopBuild.standalone { hostBridge.markStopped() } }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication) -> Bool { false }
 }
 

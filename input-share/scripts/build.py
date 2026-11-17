@@ -74,7 +74,7 @@ def main():
                 'CFBundleURLName': 'com.androidmac.mactab.inputshare',
                 'CFBundleURLSchemes': ['mactab-inputshare'],
             }],
-            'NSBonjourServices': ['_mactab-input._tcp'],
+            'NSBonjourServices': ['_mactab-input._tcp', '_adb-tls-connect._tcp'],
             'NSLocalNetworkUsageDescription': '승인한 Galaxy Tab 또는 Windows PC에 키보드와 마우스 입력을 전달합니다.'
         }, f)
     identity = os.environ.get('MACTAB_SIGN', 'MacTab Local')
@@ -113,7 +113,7 @@ def build_desktop(opt):
             'CFBundleExecutable': 'MacTabInputShare', 'CFBundlePackageType': 'APPL',
             'CFBundleVersion': '3', 'CFBundleShortVersionString': '0.3.0',
             'LSMinimumSystemVersion': '14.0', 'LSUIElement': True,
-            'NSHighResolutionCapable': True, 'NSBonjourServices': ['_mactab-input._tcp'],
+            'NSHighResolutionCapable': True, 'NSBonjourServices': ['_mactab-input._tcp', '_adb-tls-connect._tcp'],
             'NSLocalNetworkUsageDescription': 'Windows PC와 연결하여 키보드와 마우스를 공유합니다.'
         }, f)
     identity = os.environ.get('MACTAB_SIGN', 'MacTab Local')
