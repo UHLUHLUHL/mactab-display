@@ -41,6 +41,14 @@ func OpenStore(path string) *Store {
 	return s
 }
 
+// Contains checks a background recovery offer without rewriting trusted.json on each poll.
+func (s *Store) Contains(fp string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.m[fp]
+	return ok
+}
+
 // Trusted reports whether fp is paired and, if so, records it as seen now.
 func (s *Store) Trusted(fp string) bool {
 	s.mu.Lock()

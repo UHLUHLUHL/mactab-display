@@ -128,8 +128,23 @@ final class ShareController {
     private let transport = ADBTransport()
     private let directTablet = DirectTabletTransport()
     private let netTransport = NetworkTransport()
-    private var directFallbackPending = false
-    private var directFallbackModel: String?
+    private var connectingTransport: String?
+    private(set) var activeTransport: String?
+    private(set) var activeDeviceLabel: String?
+    private(set) var transportReason: String?
+    private var nextRecoveryCheck = 0.0
+    private var directDeadline: Double?
+    private var preferredTabletModel: String?
+    private var pendingDirect: DirectTabletTarget?
+    var tabletFingerprint: String? { settings.string(forKey: "lastDirectTabletFingerprint") }
+    var allowDirectRecovery: Bool {
+        !DesktopBuild.standalone && !manualStop && selectedPeer == nil && activeTransport != "direct" &&
+            connectingTransport != "direct" && (enabled || autoConnect) && owner.state == .local
+    }
+    private var safeToSwitchTablet: Bool {
+        owner.state == .local && !macInjector.active && localKeys.isEmpty && NSEvent.pressedMouseButtons == 0 &&
+            CGEventSource.flagsState(.combinedSessionState).intersection([.maskShift,.maskControl,.maskAlternate,.maskCommand]).isEmpty
+    }
     let exchange = ExchangeBroker()
     var sharesClipboard = true {
         didSet { settings.set(sharesClipboard,forKey:"sharesClipboard"); syncExchange(); onUpdate?() }
@@ -176,14 +191,17 @@ final class ShareController {
     private var entryPoint: Point?
     private var buttons = 0
     private var localKeys = Set<UInt16>()
+    private let motionTypes: Set<CGEventType> = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
     private var pending: [(CGEventType, CGEvent)] = []
-    private var pendingTrackpad: [TrackpadManager.Frame] = []
+    private var entryTrackpadFrame: TrackpadManager.Frame?
     private var entryFlags: CGEventFlags = []
     private var capsLock = false
     private var fractionX = 0.0, fractionY = 0.0
     private var lastReceive = 0.0
     private var lastCursorAt = 0.0
     private var lastMotionTrace = 0.0
+    private var nextTimingSample = 0.0
+    private var timingSample: (sequence: UInt64, sent: Double)?
     private var tabletOverlay = false
     private var lastPreviewAt = 0.0
     private var stableDeviceID: String?
@@ -259,15 +277,42 @@ final class ShareController {
             }
         }
         reverseScroll = settings.bool(forKey: "reverseScroll")
-        transport.onMessage = { [weak self] in self?.receive($0) }
-        transport.onStatus = { [weak self] text in self?.setStatus(text) }
-        transport.onFailure = { [weak self] text in self?.failed(text) }
-        directTablet.onMessage = { [weak self] in self?.receive($0) }
-        directTablet.onStatus = { [weak self] text in self?.setStatus(text) }
-        directTablet.onFailure = { [weak self] text in self?.failed(text) }
-        netTransport.onMessage = { [weak self] in self?.receive($0) }
-        netTransport.onStatus = { [weak self] text in self?.setStatus(text) }
-        netTransport.onFailure = { [weak self] text in self?.failed(text) }
+        transport.onMessage = { [weak self] message in
+            guard let self, self.connectingTransport == "adb" else { return }
+            self.receive(message)
+        }
+        transport.onStatus = { [weak self] text in
+            guard let self, self.connectingTransport == "adb" else { return }
+            self.setStatus(text)
+        }
+        transport.onFailure = { [weak self] text in
+            guard let self, self.connectingTransport == "adb" else { return }
+            self.failed(text)
+        }
+        directTablet.onMessage = { [weak self] message in
+            guard let self, self.connectingTransport == "direct" else { return }
+            self.receive(message)
+        }
+        directTablet.onStatus = { [weak self] text in
+            guard let self, self.connectingTransport == "direct" else { return }
+            self.setStatus(text)
+        }
+        directTablet.onFailure = { [weak self] text in
+            guard let self, self.connectingTransport == "direct" else { return }
+            self.failed(text)
+        }
+        netTransport.onMessage = { [weak self] message in
+            guard let self, self.connectingTransport == "windows" else { return }
+            self.receive(message)
+        }
+        netTransport.onStatus = { [weak self] text in
+            guard let self, self.connectingTransport == "windows" else { return }
+            self.setStatus(text)
+        }
+        netTransport.onFailure = { [weak self] text in
+            guard let self, self.connectingTransport == "windows" else { return }
+            self.failed(text)
+        }
         if !DesktopBuild.standalone {
             _ = DirectTabletTransport.startDiscovery { _ in }
         }
@@ -606,7 +651,9 @@ final class ShareController {
     /// The user chose to connect: lift any automatic-connection pause for this peer.
     func start() {
         if let peer = selectedPeer { for key in Self.suppressionKeys(peer) { authSuppressedUntil[key] = nil } }
-        beginConnection()
+        if !DesktopBuild.standalone && selectedPeer == nil {
+            connectPreferred(preferredModel: selectedDevice?.model ?? selectedDirectTablet?.model)
+        } else { beginConnection() }
     }
     /// Discovery, wake and watchdog connections. Never reopens an authentication the user stopped.
     @discardableResult
@@ -619,6 +666,8 @@ final class ShareController {
         guard !isPreview else { return }
         guard selectedPeer != nil || selectedDirectTablet != nil || selectedDevice != nil else { setStatus("먼저 연결할 기기(Galaxy Tab 또는 Windows PC)를 선택하세요"); return }
         manualStop = false
+        activeTransport = nil
+        activeDeviceLabel = nil
         lastFailureKind = nil
         enabled = true; ready = false; tabletLocked = false; retryGeneration += 1; reconnectAttempt = 0
         stableDeviceID = nil; desktopConfigured = false; desktopIssue = nil; peerDisplayInputs = []
@@ -629,17 +678,18 @@ final class ShareController {
         returnToMac()
         stopTransports()
         if let peer = selectedPeer {
-            directFallbackPending = false
+            connectingTransport = "windows"
             settings.set(try? JSONEncoder().encode(peer), forKey: "lastNetworkPeer")
             settings.set("windows", forKey: "lastTargetKind")
             setStatus("\(peer.name)에 연결 중")
             netTransport.start(peer: peer)
         } else if let target = selectedDirectTablet {
+            connectingTransport = "direct"
             settings.set("android", forKey: "lastTargetKind")
             setStatus("\(target.model)에 직접 TLS (Shizuku) 연결 중")
             directTablet.start(target: target)
         } else if let device = selectedDevice {
-            directFallbackPending = false
+            connectingTransport = "adb"
             settings.set("android", forKey: "lastTargetKind")
             setStatus("갤탭에 연결 중 (ADB 폴백)")
             transport.start(device: device)
@@ -648,7 +698,17 @@ final class ShareController {
     }
     func stop(manual: Bool = true) {
         guard !isPreview else { return }
+        if let activeTransport {
+            NSLog("Input Share transport stopped: %@ (%@)", activeTransport, manual ? "stop requested" : "system session inactive")
+        }
         manualStop = manual
+        pendingDirect = nil
+        directDeadline = nil
+        connectingTransport = nil
+        activeTransport = nil
+        activeDeviceLabel = nil
+        transportReason = nil
+        if !DesktopBuild.standalone { _ = DirectTabletTransport.consumeHandoff(recovery: true) }
         lastFailureKind = nil
         enabled = false; ready = false; retryGeneration += 1
         returnToMac(); stopTransports(); removeTap(); setStatus("입력 공유가 중지됐습니다")
@@ -662,65 +722,106 @@ final class ShareController {
     /// the last session was with a Windows PC. Prefers a fresh short-lived Direct TLS handoff first, and
     /// falls back cleanly to ADB when Shizuku/direct TLS is unavailable.
     func connectPreferred(preferredModel: String? = nil, preferDirectHandoff: Bool = false) {
-        if let handoff = DirectTabletTransport.consumeHandoff() {
-            manualStop = false
-            lastFailureKind = nil
-            selectedPeer = nil
-            selectedDevice = nil
-            selectedDirectTablet = handoff
-            directFallbackPending = true
-            directFallbackModel = preferredModel ?? handoff.model
-            lastDiscoveredCount = max(lastDiscoveredCount ?? 0, 1)
-            start()
-            return
-        }
-        if enabled && ready && selectedPeer == nil {
-            lastFailureKind = nil
-            onUpdate?()
-            return
-        }
         manualStop = false
-        lastFailureKind = nil
-        _ = preferDirectHandoff
-        connectViaADBFallback(preferredModel: preferredModel)
+        if let handoff = DirectTabletTransport.consumeHandoff() {
+            if activeTransport == "direct", selectedDirectTablet?.fingerprint == handoff.fingerprint { return }
+            if ready && !safeToSwitchTablet {
+                pendingDirect = handoff
+                return
+            }
+            startDirect(handoff)
+            return
+        }
+        if enabled && ready && selectedPeer == nil { return }
+        if selectedPeer != nil { stop(manual: false); selectedPeer = nil }
+        preferredTabletModel = preferredModel
+        waitForDirect(reason: preferDirectHandoff ? "갤탭 직접 연결 정보 갱신 중" : "Shizuku 직접 연결 확인 중")
     }
 
-    private func connectViaADBFallback(preferredModel: String? = nil, directFailureReason: String? = nil) {
-        directFallbackPending = false
+    private func startDirect(_ target: DirectTabletTarget) {
+        pendingDirect = nil
+        preferredTabletModel = target.model
+        selectedPeer = nil
+        selectedDevice = nil
+        selectedDirectTablet = target
+        lastDiscoveredCount = max(lastDiscoveredCount ?? 0, 1)
+        beginConnection()
+    }
+
+    private func waitForDirect(reason: String) {
+        if directDeadline == nil { directDeadline = now + 12 }
+        enabled = true
+        ready = false
         selectedDirectTablet = nil
-        setStatus(directFailureReason == nil ? "연결 가능한 갤럭시탭을 찾는 중" : "직접 TLS 연결 불가 · ADB 폴백으로 전환 중")
+        connectingTransport = nil
+        retryGeneration += 1
+        setStatus(reason)
+        syncWatchdog()
+    }
+
+    private func checkDirectRecovery() {
+        guard !DesktopBuild.standalone, !manualStop, now >= nextRecoveryCheck else { return }
+        nextRecoveryCheck = now + 0.5
+        if let pending = pendingDirect {
+            if Date() >= pending.expiresAt { pendingDirect = nil }
+            else if safeToSwitchTablet { startDirect(pending); return }
+        }
+        if allowDirectRecovery, safeToSwitchTablet, let target = DirectTabletTransport.consumeHandoff(recovery: true) {
+            startDirect(target)
+            return
+        }
+        if let deadline = directDeadline, now >= deadline, connectingTransport != "direct" {
+            directDeadline = nil
+            connectViaADBFallback()
+        }
+    }
+
+    private func connectViaADBFallback() {
+        selectedDirectTablet = nil
+        connectingTransport = "adb"
+        retryGeneration += 1
+        let generation = retryGeneration
+        if transportReason == nil { recordTransportReason("Shizuku 직접 연결 응답 시간 초과") }
+        setStatus("직접 연결 대기 종료 · ADB 폴백으로 연결 중")
+        if let id = stableDeviceID, !id.isEmpty, let target = selectedDevice {
+            ADBTransport.resolve(target: target, deviceID: id) { [weak self] result in
+                guard let self, self.enabled, self.retryGeneration == generation else { return }
+                if case .success(let device?) = result {
+                    self.selectedDevice = device
+                    self.beginConnection()
+                } else { self.fallbackUnavailable("이전에 연결한 갤탭의 ADB 연결을 기다리는 중") }
+            }
+            return
+        }
         ADBTransport.devices { [weak self] result in
-            guard let self else { return }
+            guard let self, self.enabled, self.retryGeneration == generation else { return }
             switch result {
             case .failure(let error):
-                self.enabled = false
-                self.ready = false
-                self.lastDiscoveredCount = 0
-                self.lastFailureKind = "need_adb"
-                self.setStatus(error.localizedDescription)
-                self.syncWatchdog()
+                self.fallbackUnavailable(error.localizedDescription)
             case .success(let list):
                 self.lastDiscoveredCount = list.count
-                guard !list.isEmpty else {
-                    self.enabled = false
-                    self.ready = false
-                    self.lastFailureKind = "need_adb"
-                    self.setStatus("연결된 기기 없음 · Shizuku 또는 무선 디버깅을 확인하세요")
-                    self.syncWatchdog()
+                let model = self.preferredTabletModel?.replacingOccurrences(of: "-", with: "_")
+                let candidates = list.filter { device in model.map { device.model.caseInsensitiveCompare($0) == .orderedSame } ?? true }
+                let current = candidates.first { $0.serial == self.selectedDevice?.serial }
+                guard let device = current ?? candidates.first(where: { $0.model.hasPrefix("SM_X") }) ?? candidates.first else {
+                    self.fallbackUnavailable("선택한 갤탭의 ADB 연결을 찾지 못했습니다")
                     return
                 }
-                let normalized = preferredModel?.replacingOccurrences(of: "-", with: "_")
-                if let current = self.selectedDevice, list.contains(where: { $0.serial == current.serial }) {
-                    self.selectedDevice = current
-                } else if let normalized, let matched = list.first(where: { $0.model.caseInsensitiveCompare(normalized) == .orderedSame }) {
-                    self.selectedDevice = matched
-                } else {
-                    self.selectedDevice = list.first(where: { $0.model.hasPrefix("SM_X") }) ?? list[0]
-                }
-                self.selectedPeer = nil // otherwise start() reconnects the stored Windows PC
-                self.start()
+                self.selectedDevice = device
+                self.selectedPeer = nil
+                self.beginConnection()
             }
         }
+    }
+
+    private func fallbackUnavailable(_ message: String) {
+        ready = false
+        connectingTransport = nil
+        lastFailureKind = "need_adb"
+        enabled = autoReconnect
+        directDeadline = enabled ? now + 15 : nil
+        setStatus(message)
+        syncWatchdog()
     }
 
     func autoConnectIfDiscovered(_ devices: [TabletDevice]) {
@@ -744,7 +845,8 @@ final class ShareController {
         }
         selectedPeer = nil
         selectedDirectTablet = nil
-        startAutomatically()
+        if DesktopBuild.standalone { startAutomatically() }
+        else { connectPreferred(preferredModel: preferredTabletModel ?? selectedDevice?.model) }
     }
     func autoConnectPeersIfDiscovered(_ peers: [NetworkPeer]) {
         guard DesktopBuild.standalone else { return }
@@ -845,7 +947,8 @@ final class ShareController {
         let exitTabletPoint = tabletPoint
         if wasSharing { HandoffTrace.write("return epoch=\(owner.epoch) from=\(owner.state) reason=\(reason ?? "explicit") native=\(tabletPoint) seq=\(owner.sequence)") }
         if wasSharing { sendTransport(["type":"leave", "epoch":owner.epoch]) }
-        owner.leave(now: now); outgoingShortcuts.reset(); keyboard.release(); trackpad.resetRemoteState(); buttons = 0; pending.removeAll(); pendingTrackpad.removeAll()
+        owner.leave(now: now); outgoingShortcuts.reset(); keyboard.release(); trackpad.resetRemoteState(); buttons = 0; pending.removeAll(); entryTrackpadFrame = nil
+        timingSample = nil
         fractionX = 0; fractionY = 0; setTransportInteractive(false)
         let restore = point ?? entryPoint ?? macScreen.bounds.center
         capture.release(at:wasSharing ? restore : nil)
@@ -868,6 +971,11 @@ final class ShareController {
         syncWatchdog()
         if let reason { setStatus(reason) } else { onUpdate?() }
     }
+    private func recordTransportReason(_ reason: String) {
+        transportReason = reason
+        NSLog("Input Share transport: %@", reason)
+    }
+
     private func failed(_ text: String) {
         exchange.stop()
         guard enabled else { return }
@@ -880,6 +988,8 @@ final class ShareController {
             enabled = false; retryGeneration += 1
             if let peer = selectedPeer { suppressAuth(peer) }
         }
+        activeTransport = nil
+        activeDeviceLabel = nil
         let wasReady = ready
         ready = false; returnToMac(); removeTap(); syncWatchdog()
         if authenticationStopped {
@@ -887,24 +997,20 @@ final class ShareController {
             return
         }
         if let direct = selectedDirectTablet {
-            if !wasReady && directFallbackPending {
-                connectViaADBFallback(preferredModel: directFallbackModel ?? direct.model, directFailureReason: text)
-                return
-            }
-            // Direct TLS tokens are single-use (30s TTL) issued by the authenticated MacTab control channel.
-            // If a direct session drops, check for a fresh handoff first; otherwise fall back to ADB or ask
-            // the tablet's MacTab app to reconnect cleanly.
-            if let fresh = DirectTabletTransport.consumeHandoff() {
-                selectedDirectTablet = fresh
-                setStatus("\(fresh.model)에 직접 TLS (Shizuku) 다시 연결 중")
-                directTablet.start(target: fresh)
-                return
-            }
+            recordTransportReason(text)
+            preferredTabletModel = direct.model
+            directTablet.stop()
             selectedDirectTablet = nil
-            enabled = false
-            setStatus("직접 TLS 연결이 끊겼습니다 · 갤탭 MacTab 앱에서 다시 연결하거나 ADB 폴백을 사용하세요")
-            if autoReconnect {
-                connectViaADBFallback(preferredModel: direct.model, directFailureReason: text)
+            connectingTransport = nil
+            if wasReady && !autoReconnect {
+                stop(manual: true)
+                setStatus(text)
+            } else if let deadline = directDeadline, now >= deadline {
+                directDeadline = nil
+                nextRecoveryCheck = now + 10
+                connectViaADBFallback()
+            } else {
+                waitForDirect(reason: "Shizuku 직접 연결 재시도 중 · " + text)
             }
             return
         }
@@ -921,6 +1027,12 @@ final class ShareController {
             return
         }
         guard let target = selectedDevice else { return }
+        if !DesktopBuild.standalone {
+            preferredTabletModel = target.model
+            recordTransportReason(text)
+            waitForDirect(reason: "Shizuku 직접 연결 재시도 중")
+            return
+        }
         reconnectAttempt += 1; retryGeneration += 1; let retry = retryGeneration
         let delay = min(15.0, pow(2, Double(min(4, reconnectAttempt - 1))))
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
@@ -990,7 +1102,16 @@ final class ShareController {
             tabletLocked = (m["locked"] as? Bool) ?? false
             lastFailureKind = nil
             if lastDiscoveredCount == nil || lastDiscoveredCount == 0 { lastDiscoveredCount = 1 }
-            ready = true; reconnectAttempt = 0; directFallbackPending = false; installTap()
+            ready = true; reconnectAttempt = 0; directDeadline = nil
+            activeTransport = connectingTransport
+            activeDeviceLabel = selectedDirectTablet?.label ?? selectedDevice?.label ?? selectedPeer?.name
+            if let target = selectedDirectTablet {
+                settings.set(target.fingerprint, forKey: "lastDirectTabletFingerprint")
+                owner.resume(after: epoch)
+                transportReason = nil
+            }
+            NSLog("Input Share transport ready: %@", activeTransport ?? "unknown")
+            installTap()
             syncWatchdog()
             tabletOverlay = m["edgeOverlay"] as? Bool == true
             stableDeviceID = m["deviceId"] as? String
@@ -1078,14 +1199,23 @@ final class ShareController {
             guard owner.acknowledge(epoch:epoch,now:now) else { return }
             HandoffTrace.write("entered epoch=\(epoch) native=\(tabletPoint) pending=\(pending.count) focus=\(NSApp.isActive)")
             guard capture.engaged, NSApp.isActive else { returnToMac(reason:"Mac 입력 제어를 확보하지 못해 복귀했습니다"); return }
-            trackpad.resetRemoteState()
             capsLock = entryFlags.contains(.maskAlphaShift)
             keyboard.modifiers = modifiers(entryFlags); sendKeyboard()
             let saved = pending; pending.removeAll()
-            let savedTrackpad = pendingTrackpad; pendingTrackpad.removeAll()
-            for (type,event) in saved where owner.state == .remote { handleRemote(type,event) }
-            for frame in savedTrackpad where owner.state == .remote {
-                sendInput(["type":"touchpad","c":frame.contacts,"t":frame.scanTime100Us,"b":frame.button ? 1 : 0])
+            if let frame = entryTrackpadFrame, !frame.contacts.isEmpty {
+                sendInput(["type":"touchpad","c":frame.contacts,"t":frame.scanTime100Us,"b":0])
+            }
+            entryTrackpadFrame = nil
+            let acknowledgement = DispatchTime.now().uptimeNanoseconds
+            var budget = EntryMotionBudget()
+            for (type, event) in saved where owner.state == .remote {
+                if selectedPeer == nil && motionTypes.contains(type) {
+                    let delta = Point(event.getDoubleValueField(.mouseEventDeltaX), event.getDoubleValueField(.mouseEventDeltaY))
+                    guard let carry = budget.take(delta, sampleTime: event.timestamp, acknowledgement: acknowledgement) else { continue }
+                    event.setDoubleValueField(.mouseEventDeltaX, value: carry.x)
+                    event.setDoubleValueField(.mouseEventDeltaY, value: carry.y)
+                }
+                handleRemote(type, event)
             }
             if owner.state == .remote { setStatus("\(remoteDeviceName ?? "연결된 기기") 조작 중 · 화면 끝에서 Mac으로 돌아오기") }
         case "rejected":
@@ -1129,6 +1259,13 @@ final class ShareController {
                 setStatus("Windows에서 화면 구성을 변경했습니다")
             }
             if tabletLocked && owner.state != .local { returnToMac(reason:"갤탭이 잠겨 Mac으로 돌아왔습니다") }
+        case "ack":
+            if let sample = timingSample, (m["seq"] as? NSNumber)?.uint64Value == sample.sequence,
+               let received = (m["receivedNs"] as? NSNumber)?.int64Value,
+               let submitted = (m["submittedNs"] as? NSNumber)?.int64Value {
+                HandoffTrace.write("pointer timing transport=\(activeTransport ?? "unknown") seq=\(sample.sequence) rttMs=\((now-sample.sent)*1000) androidSubmitMs=\(Double(submitted-received)/1e6)")
+                timingSample = nil
+            }
         case "overlay_unavailable":
             tabletOverlay = false
             HandoffTrace.write("tablet overlay unavailable; Mac edge preview fallback")
@@ -1145,6 +1282,7 @@ final class ShareController {
         }
     }
     private func tick() {
+        checkDirectRecovery()
         if !enabled {
             if DesktopBuild.standalone { autoConnectPeersIfDiscovered(NetworkTransport.currentPeers()); return }
             // Only the Galaxy Tab (ADB) is reached automatically here; Direct TLS sessions are started with
@@ -1267,9 +1405,11 @@ final class ShareController {
         guard enabled, ready, sharingEnabled, !applyingProfile else { return false }
         if owner.state != .remote && owner.state != .entering && exchange.handlePasteEvent(type,e) { return true }
         if owner.state == .entering {
-            let trackpadSynthesized = trackpad.isActive(now: now) && [.mouseMoved,.leftMouseDragged,.rightMouseDragged,.otherMouseDragged,.scrollWheel].contains(type)
-            if trackpadSynthesized { return true }
-            if type == .mouseMoved, let last = pending.last, last.0 == .mouseMoved {
+            if (motionTypes.contains(type) || type == .scrollWheel), trackpad.ownsPointerEvent(e, now: now) { return true }
+            if selectedPeer == nil && motionTypes.contains(type), pending.last?.0 == type {
+                // Keep the last sample and its timestamp; preserve button/key boundaries.
+                if let copy = e.copy() { pending[pending.count - 1] = (type, copy) }
+            } else if type == .mouseMoved, let last = pending.last, last.0 == .mouseMoved {
                 last.1.setIntegerValueField(.mouseEventDeltaX,value:last.1.getIntegerValueField(.mouseEventDeltaX)+e.getIntegerValueField(.mouseEventDeltaX))
                 last.1.setIntegerValueField(.mouseEventDeltaY,value:last.1.getIntegerValueField(.mouseEventDeltaY)+e.getIntegerValueField(.mouseEventDeltaY))
             } else if let copy = e.copy() { pending.append((type,copy)) }
@@ -1342,7 +1482,7 @@ final class ShareController {
     private func commitEnterFree(at p: Point, macScreen: MacScreen, bridge: EdgeBridge, winPoint: Point, flags: CGEventFlags) -> Bool {
         exchange.leaving()
         if macInjector.active { returnToMac() }
-        let epoch = owner.enter(now: now); entryFlags = flags; pending.removeAll(); pendingTrackpad.removeAll()
+        let epoch = owner.enter(now: now); entryFlags = flags; pending.removeAll(); entryTrackpadFrame = nil
         lastRemoteMacScreenID = macScreen.id
         syncTrackpadMode(); syncWatchdog()
         HandoffTrace.write("enter-free epoch=\(epoch) mac=\(p) win=\(winPoint) mon=\(bridge.winMonitor.id)")
@@ -1370,7 +1510,7 @@ final class ShareController {
     private func commitEnter(at p:Point,target:Point,delta d:Point,flags:CGEventFlags) -> Bool {
         exchange.leaving()
         if selectedPeer != nil, macInjector.active { returnToMac() }
-        let epoch = owner.enter(now:now); entryFlags = flags; pending.removeAll(); pendingTrackpad.removeAll()
+        let epoch = owner.enter(now:now); entryFlags = flags; pending.removeAll(); entryTrackpadFrame = nil
         syncTrackpadMode(); syncWatchdog()
         HandoffTrace.write("enter epoch=\(epoch) mac=\(p) target=\(target)")
         let r = macScreen.bounds
@@ -1432,8 +1572,9 @@ final class ShareController {
             return
         }
         if owner.state == .entering {
-            if pendingTrackpad.count >= 32 { pendingTrackpad.removeFirst() }
-            pendingTrackpad.append(frame)
+            // The first absolute contact is Android's baseline. Replaying the path
+            // before the ACK would accelerate the pointer a second time.
+            entryTrackpadFrame = frame
             return
         }
         guard owner.state == .remote else { return }
@@ -1447,7 +1588,7 @@ final class ShareController {
     private func handleRemote(_ type:CGEventType,_ e:CGEvent) {
         switch type {
         case .mouseMoved,.leftMouseDragged,.rightMouseDragged,.otherMouseDragged:
-            if trackpad.isActive(now: now) { return }
+            if trackpad.ownsPointerEvent(e, now: now) { return }
             let delta = Point(e.getDoubleValueField(.mouseEventDeltaX),e.getDoubleValueField(.mouseEventDeltaY))
             if HandoffTrace.enabled && now-lastMotionTrace > 0.1 {
                 lastMotionTrace = now
@@ -1462,10 +1603,10 @@ final class ShareController {
             if dx != 0 || dy != 0 { sendInput(["type":"pointer","dx":max(-32767,min(32767,dx)),"dy":max(-32767,min(32767,dy)),"buttons":buttons]) }
         case .leftMouseDown,.rightMouseDown,.otherMouseDown,.leftMouseUp,.rightMouseUp,.otherMouseUp:
             let down = type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
-            if down, (type == .leftMouseDown || type == .rightMouseDown), trackpad.isActive(now: now) {
+            if down, (type == .leftMouseDown || type == .rightMouseDown), trackpad.ownsPointerEvent(e, now: now) {
                 trackpad.pushButtonState(true); return
             }
-            if !down, (type == .leftMouseUp || type == .rightMouseUp), trackpad.physicalButton {
+            if !down, (type == .leftMouseUp || type == .rightMouseUp), trackpad.physicalButton, trackpad.ownsPointerEvent(e, now: now) {
                 trackpad.pushButtonState(false); return
             }
             let bit = 1 << min(4,max(0,Int(e.getIntegerValueField(.mouseEventButtonNumber))))
@@ -1475,7 +1616,7 @@ final class ShareController {
             let continuous = e.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
             let phase = e.getIntegerValueField(.scrollWheelEventScrollPhase)
             let momentum = e.getIntegerValueField(.scrollWheelEventMomentumPhase)
-            if selectedPeer == nil && continuous && (trackpad.isActive(now: now) || phase != 0 || momentum != 0) { return }
+            if selectedPeer == nil && continuous && (trackpad.ownsPointerEvent(e, now: now) || phase != 0 || momentum != 0) { return }
             let x = e.getDoubleValueField(continuous ? .scrollWheelEventPointDeltaAxis2 : .scrollWheelEventDeltaAxis2)
             let y = e.getDoubleValueField(continuous ? .scrollWheelEventPointDeltaAxis1 : .scrollWheelEventDeltaAxis1)
             let naturalSign = (selectedPeer != nil && continuous) ? -1.0 : 1.0
@@ -1606,6 +1747,15 @@ final class ShareController {
     }
     private func sendInput(_ message:[String:Any]) {
         guard owner.state == .remote else { return }
-        var m = message; m["epoch"] = owner.epoch; m["seq"] = owner.nextSequence(); sendTransport(m)
+        let sequence = owner.nextSequence()
+        var m = message
+        m["epoch"] = owner.epoch
+        m["seq"] = sequence
+        if HandoffTrace.enabled, selectedPeer == nil, message["type"] as? String == "pointer", now >= nextTimingSample {
+            timingSample = (sequence, now)
+            nextTimingSample = now + 0.25
+            m["ack"] = true
+        }
+        sendTransport(m)
     }
 }

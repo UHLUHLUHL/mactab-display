@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import IOKit.hid
 import os
@@ -82,6 +83,15 @@ final class TrackpadManager {
     private typealias StartFn = @convention(c) (UnsafeMutableRawPointer, Int32) -> Int32
     private typealias StopFn = @convention(c) (UnsafeMutableRawPointer) -> Int32
 
+    // CGEvent carries the HID sender even when Quartz also synthesizes a mouse event
+    // for a multitouch frame. Look up its registry entry once per device.
+    private typealias CopyHIDEvent = @convention(c) (CGEvent) -> Unmanaged<CFTypeRef>?
+    private typealias SenderID = @convention(c) (CFTypeRef) -> UInt64
+    private let copyHIDEvent: CopyHIDEvent? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventCopyIOHIDEvent")
+        .map { unsafeBitCast($0, to: CopyHIDEvent.self) }
+    private let senderID: SenderID? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "IOHIDEventGetSenderID")
+        .map { unsafeBitCast($0, to: SenderID.self) }
+    private var builtInSenders: [UInt64: Bool] = [:]
     private let mtHandle: UnsafeMutableRawPointer?
     private var devices: [UnsafeMutableRawPointer] = []
     private var retainedList: CFArray?
@@ -180,7 +190,31 @@ final class TrackpadManager {
         }
     }
 
-    func isActive(now: Double) -> Bool {
+    func ownsPointerEvent(_ event: CGEvent, now: Double) -> Bool {
+        guard isActive(now: now) || physicalButton else { return false }
+        if let hid = copyHIDEvent?(event)?.takeRetainedValue(), let id = senderID?(hid), id != 0 {
+            if let known = builtInSenders[id] { return known }
+            let entry = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(id))
+            if entry != 0 {
+                defer { IOObjectRelease(entry) }
+                // The sender may be the multitouch event service or its parent HID device.
+                if let builtIn = IORegistryEntrySearchCFProperty(entry, kIOServicePlane, "Built-In" as CFString,
+                    kCFAllocatorDefault, IOOptionBits(kIORegistryIterateParents | kIORegistryIterateRecursively)) as? NSNumber {
+                    let product = IORegistryEntrySearchCFProperty(entry, kIOServicePlane, "Product" as CFString,
+                        kCFAllocatorDefault, IOOptionBits(kIORegistryIterateParents | kIORegistryIterateRecursively)) as? String
+                    let isTrackpad = builtIn.boolValue && (IOObjectConformsTo(entry, "AppleMultitouchDevice") != 0 ||
+                        product?.localizedCaseInsensitiveContains("trackpad") == true)
+                    builtInSenders[id] = isTrackpad
+                    return isTrackpad
+                }
+            }
+        }
+        // Quartz marks synthesized touch mouse events even on systems without a usable sender ID.
+        return event.type != .scrollWheel &&
+            event.getIntegerValueField(.mouseEventSubtype) == Int64(NSEvent.EventSubtype.touch.rawValue)
+    }
+
+    private func isActive(now: Double) -> Bool {
         activityLock.withLock { $0.activeCount > 0 || ($0.lastTouchUptime > 0 && now - $0.lastTouchUptime < 0.08) }
     }
 

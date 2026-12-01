@@ -16,12 +16,12 @@ class ControlClient {
     var macFingerprint = ""; private set
     private lateinit var reader: BufferedReader
     private lateinit var writer: BufferedWriter
-    fun connect(host: String, port: Int) {
+    fun connect(host: String, port: Int, readTimeoutMs: Int = 0) {
         plain.connect(InetSocketAddress(host, port), 4000)
         plain.tcpNoDelay = true
         plain.soTimeout = 10_000 // handshake
         val tls = Identity.wrap(plain, host, port)
-        plain.soTimeout = 0
+        tls.soTimeout = readTimeoutMs
         macFingerprint = Pairing.fingerprint(tls.session.peerCertificates[0].encoded)
         socket = tls
         reader = socket.getInputStream().bufferedReader(Charsets.UTF_8)

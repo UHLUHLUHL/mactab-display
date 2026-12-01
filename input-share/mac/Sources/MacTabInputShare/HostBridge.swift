@@ -10,6 +10,10 @@ struct InputShareStatusSnapshot: Codable, Equatable {
     let hasTrackpadPermission: Bool
     let deviceCount: Int?
     let deviceLabel: String?
+    var transport: String? = nil
+    var transportReason: String? = nil
+    var tabletFingerprint: String? = nil
+    var allowDirectRecovery = false
     let state: String
     let status: String
     var updatedAt: Double
@@ -23,6 +27,8 @@ struct InputShareStatusSnapshot: Codable, Equatable {
             lhs.hasTrackpadPermission == rhs.hasTrackpadPermission &&
             lhs.deviceCount == rhs.deviceCount &&
             lhs.deviceLabel == rhs.deviceLabel &&
+            lhs.transport == rhs.transport && lhs.transportReason == rhs.transportReason &&
+            lhs.tabletFingerprint == rhs.tabletFingerprint && lhs.allowDirectRecovery == rhs.allowDirectRecovery &&
             lhs.state == rhs.state &&
             lhs.status == rhs.status
     }
@@ -58,7 +64,7 @@ final class HostBridge {
             hasPermission: controller.hasPermission,
             hasTrackpadPermission: controller.hasTrackpadPermission,
             deviceCount: controller.lastDiscoveredCount,
-            deviceLabel: controller.selectedDirectTablet?.label ?? controller.selectedDevice?.label,
+            deviceLabel: nil,
             state: "stopped",
             status: status,
             updatedAt: Date().timeIntervalSince1970
@@ -130,7 +136,11 @@ final class HostBridge {
             hasPermission: controller.hasPermission,
             hasTrackpadPermission: controller.hasTrackpadPermission,
             deviceCount: controller.lastDiscoveredCount,
-            deviceLabel: controller.selectedDirectTablet?.label ?? controller.selectedDevice?.label,
+            deviceLabel: controller.activeDeviceLabel,
+            transport: controller.activeTransport,
+            transportReason: controller.transportReason,
+            tabletFingerprint: controller.tabletFingerprint,
+            allowDirectRecovery: controller.allowDirectRecovery,
             state: state,
             status: controller.status,
             updatedAt: Date().timeIntervalSince1970

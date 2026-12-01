@@ -29,6 +29,10 @@ type directTabletHandoff struct {
 }
 
 type inputShareStatus struct {
+	Transport             string  `json:"transport"`
+	TransportReason       string  `json:"transportReason"`
+	AllowDirectRecovery   bool    `json:"allowDirectRecovery"`
+	TabletFingerprint     string  `json:"tabletFingerprint"`
 	PID                   int     `json:"pid"`
 	Enabled               bool    `json:"enabled"`
 	Ready                 bool    `json:"ready"`
@@ -49,10 +53,11 @@ func (s inputShareStatus) alive() bool {
 // inputShareManager launches and inspects the standalone MacTab Input Share.app
 // helper bundle without linking its Swift/UI runtime into the Go server.
 type inputShareManager struct {
-	dir       string
-	mu        sync.Mutex
-	onChange  func()
-	watching  bool
+	dir          string
+	mu           sync.Mutex
+	onChange     func()
+	watching     bool
+	recoveryPeer string
 }
 
 func newInputShareManager(dir string, onChange func()) *inputShareManager {
@@ -67,7 +72,7 @@ func (m *inputShareManager) directHandoffPath() string {
 	return filepath.Join(m.dir, "input-share-direct.json")
 }
 
-func (m *inputShareManager) writeDirectHandoff(h directTabletHandoff) error {
+func (m *inputShareManager) writeDirectHandoff(h directTabletHandoff, path string) error {
 	if err := os.MkdirAll(m.dir, 0o700); err != nil {
 		return err
 	}
@@ -75,11 +80,11 @@ func (m *inputShareManager) writeDirectHandoff(h directTabletHandoff) error {
 	if err != nil {
 		return err
 	}
-	tmp := m.directHandoffPath() + ".tmp"
+	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, m.directHandoffPath())
+	return os.Rename(tmp, path)
 }
 
 func (m *inputShareManager) findApp() string {
@@ -261,16 +266,37 @@ func (m *inputShareManager) toReply(st inputShareStatus) session.InputShareReply
 		state = "need_permission"
 	}
 	return session.InputShareReply{
-		State:       state,
-		Status:      st.Status,
-		DeviceLabel: st.DeviceLabel,
-		Message:     st.Status,
+		State:           state,
+		Status:          st.Status,
+		DeviceLabel:     st.DeviceLabel,
+		Transport:       st.Transport,
+		TransportReason: st.TransportReason,
+		Message:         st.Status,
 	}
 }
 
 func (m *inputShareManager) handleRemote(ctx context.Context, h session.Hello, remote net.Addr, command string) session.InputShareReply {
 	switch command {
+	case "recover":
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		st := m.readStatus()
+		expected := m.recoveryPeer
+		if expected == "" {
+			expected = st.TabletFingerprint
+		}
+		if !st.alive() || !st.AllowDirectRecovery || expected == "" || expected != h.PeerFingerprint {
+			return session.InputShareReply{State: "idle"}
+		}
+		if !m.storeEndpoint(h, remote, m.directHandoffPath()+".recovery") {
+			return session.InputShareReply{State: "unavailable"}
+		}
+		return session.InputShareReply{State: "offered"}
 	case "stop":
+		m.mu.Lock()
+		m.recoveryPeer = ""
+		_ = os.Remove(m.directHandoffPath() + ".recovery")
+		m.mu.Unlock()
 		_ = os.Remove(m.directHandoffPath())
 		m.stop()
 		if m.onChange != nil {
@@ -287,24 +313,11 @@ func (m *inputShareManager) handleRemote(ctx context.Context, h session.Hello, r
 				Message: "MacTab 앱을 다시 빌드하거나 MacTab Input Share.app 위치를 확인하세요.",
 			}
 		}
-		hasDirect := false
-		if h.InputShareDirect != nil && h.InputShareDirect.Port > 0 && h.InputShareDirect.Token != "" && remote != nil {
-			host, _, err := net.SplitHostPort(remote.String())
-			if err == nil && host != "" {
-				if err := m.writeDirectHandoff(directTabletHandoff{
-					Host:        host,
-					Port:        h.InputShareDirect.Port,
-					Fingerprint: h.InputShareDirect.Fingerprint,
-					Token:       h.InputShareDirect.Token,
-					Model:       h.Device,
-					UpdatedAt:   float64(time.Now().UnixNano()) / 1e9,
-				}); err != nil {
-					log.Printf("inputshare: write direct handoff failed: %v", err)
-				} else {
-					hasDirect = true
-				}
-			}
-		}
+		m.mu.Lock()
+		m.recoveryPeer = h.PeerFingerprint
+		_ = os.Remove(m.directHandoffPath() + ".recovery")
+		hasDirect := m.storeEndpoint(h, remote, m.directHandoffPath())
+		m.mu.Unlock()
 		cur := m.readStatus()
 		if cur.alive() && cur.Enabled && cur.Ready && !hasDirect {
 			return m.toReply(cur)
@@ -346,4 +359,24 @@ func (m *inputShareManager) handleRemote(ctx context.Context, h session.Hello, r
 		}
 		return session.InputShareReply{State: "starting", Status: "맥에서 입력 공유를 시작하는 중입니다", Message: "맥에서 입력 공유를 시작하는 중입니다"}
 	}
+}
+
+func (m *inputShareManager) storeEndpoint(h session.Hello, remote net.Addr, path string) bool {
+	info := h.InputShareDirect
+	if info == nil || remote == nil || info.Port <= 0 || info.Port > 65535 ||
+		len(info.Fingerprint) != 64 || info.Fingerprint != h.PeerFingerprint || len(info.Token) != 64 {
+		return false
+	}
+	host, _, err := net.SplitHostPort(remote.String())
+	if err != nil || host == "" {
+		return false
+	}
+	if err := m.writeDirectHandoff(directTabletHandoff{
+		Host: host, Port: info.Port, Fingerprint: info.Fingerprint, Token: info.Token,
+		Model: h.Device, UpdatedAt: float64(time.Now().UnixNano()) / 1e9,
+	}, path); err != nil {
+		log.Printf("inputshare: write direct handoff failed: %v", err)
+		return false
+	}
+	return true
 }

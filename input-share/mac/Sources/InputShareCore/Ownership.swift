@@ -8,6 +8,10 @@ public struct Ownership {
     public private(set) var changedAt: TimeInterval = 0
     public private(set) var heardAt: TimeInterval = 0
     public init() {}
+    /// The Shizuku worker can outlive the Mac input helper.
+    public mutating func resume(after remoteEpoch: UInt64) {
+        if state == .local { epoch = max(epoch, remoteEpoch) }
+    }
     public mutating func enter(now: TimeInterval) -> UInt64 {
         epoch &+= 1; if epoch == 0 { epoch = 1 }
         sequence = 0; state = .entering; changedAt = now; heardAt = now

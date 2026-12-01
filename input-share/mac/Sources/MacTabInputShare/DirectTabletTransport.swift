@@ -13,6 +13,7 @@ struct DirectTabletTarget: Equatable, Hashable {
     /// Short-lived (30s TTL) single-use token issued by the tablet over the authenticated MacTab
     /// control channel. Held strictly in memory and never persisted to disk or Keychain.
     let token: String
+    let expiresAt: Date
 
     var label: String {
         if let host, !host.isEmpty {
@@ -37,6 +38,7 @@ final class DirectTabletTransport {
     private var buffer = Data()
     private var timer: DispatchSourceTimer?
     private var heartbeatGeneration = 0
+    private var receivedHello = false
     private var pendingSends = 0
     private var pingID: UInt64 = 0
     private var fastPing = false
@@ -79,15 +81,17 @@ final class DirectTabletTransport {
 
     /// Consumes and deletes the 0600 handoff file written by MacTab Go server after receiving a
     /// short-lived single-use token over the authenticated protocol-v2 control channel.
-    static func consumeHandoff() -> DirectTabletTarget? {
-        let url = handoffURL
-        guard let data = try? Data(contentsOf: url),
+    static func consumeHandoff(recovery: Bool = false) -> DirectTabletTarget? {
+        let url = recovery ? handoffURL.appendingPathExtension("recovery") : handoffURL
+        let claimed = url.appendingPathExtension("reading")
+        guard rename(url.path, claimed.path) == 0 else { return nil }
+        defer { try? FileManager.default.removeItem(at: claimed) }
+        guard let data = try? Data(contentsOf: claimed),
               let payload = try? JSONDecoder().decode(HandoffPayload.self, from: data) else {
             return nil
         }
-        try? FileManager.default.removeItem(at: url)
         let age = Date().timeIntervalSince1970 - payload.updatedAt
-        guard age >= -5 && age < 35,
+        guard age >= -5 && age < 30,
               !payload.host.isEmpty,
               payload.port > 0, payload.port <= 65535,
               payload.fingerprint.count == 64,
@@ -104,7 +108,8 @@ final class DirectTabletTransport {
             port: port,
             bonjourName: nil,
             fingerprint: fp,
-            token: payload.token
+            token: payload.token,
+            expiresAt: Date(timeIntervalSince1970: payload.updatedAt + 29)
         )
     }
 
@@ -200,8 +205,8 @@ final class DirectTabletTransport {
                     self.startHeartbeat(generation: g)
                 case .failed(let err):
                     self.fail("갤탭 직접 TLS 연결 오류: \(err.localizedDescription)", generation: g)
-                case .waiting(let err):
-                    self.fail("갤탭 직접 TLS 연결 대기: \(err.localizedDescription)", generation: g)
+                case .waiting:
+                    break // Network.framework can recover before the handshake deadline.
                 default:
                     break
                 }
@@ -210,10 +215,8 @@ final class DirectTabletTransport {
 
             self.queue.asyncAfter(deadline: .now() + 5.0) { [weak self, weak conn] in
                 guard let self, let conn, self.generation == g else { return }
-                switch conn.state {
-                case .ready, .cancelled, .failed: return
-                default:
-                    self.fail("갤탭 직접 TLS 응답 시간 초과", generation: g)
+                if !self.receivedHello && conn.state != .cancelled {
+                    self.fail("갤탭 직접 TLS 인증 응답 시간 초과", generation: g)
                 }
             }
         }
@@ -277,6 +280,7 @@ final class DirectTabletTransport {
                         self.fail("갤탭에서 잘못된 입력 상태를 받았습니다.", generation: g)
                         return
                     }
+                    if object["type"] as? String == "hello" { self.receivedHello = true }
                     DispatchQueue.main.async { self.onMessage?(object) }
                 }
                 if self.buffer.count > 8192 {
@@ -328,6 +332,7 @@ final class DirectTabletTransport {
         timer?.cancel(); timer = nil
         connection?.cancel(); connection = nil
         buffer.removeAll()
+        receivedHello = false
         pendingSends = 0
         fastPing = false
         activeEpoch = 0

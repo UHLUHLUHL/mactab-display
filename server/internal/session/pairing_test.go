@@ -3,6 +3,7 @@ package session
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
@@ -173,4 +174,36 @@ func TestInputNeedsToken(t *testing.T) {
 		t.Fatalf("wrong token: %v, want the connection closed", err)
 	}
 	_ = tb
+}
+
+// A recovery offer from a previously paired tablet must leave its foreground control socket usable.
+func TestInputShareRecoveryKeepsControlSession(t *testing.T) {
+	p := newPairRig(t)
+	id, fp := tabletID(t)
+	p.srv.Pairs.Add(fp, "test tablet")
+	p.srv.OnInputShare = func(_ context.Context, h Hello, _ net.Addr, command string) InputShareReply {
+		if command == "recover" && h.PeerFingerprint == fp {
+			return InputShareReply{State: "offered"}
+		}
+		return InputShareReply{State: "ready", Transport: "adb"}
+	}
+	control, _ := p.dialTLS(id, `{"type":"hello","proto":2,"mode":"inputshare","inputShareAction":"status"}`)
+	first := control.expectType("inputShare")
+	if first["directRecovery"] != true || first["transport"] != "adb" {
+		t.Fatal(first)
+	}
+	offer := fmt.Sprintf(`{"type":"inputShareRecovery","proto":2,"inputShareDirect":{"fingerprint":"%s"}}`, fp)
+	renewal, _ := p.dialTLS(id, offer)
+	if state := renewal.expectType("inputShareRecovery")["state"]; state != "offered" {
+		t.Fatal(state)
+	}
+	other, _ := tabletID(t)
+	unpaired, _ := p.dialTLS(other, offer)
+	if code := unpaired.expectType("error")["code"]; code != "not_approved" {
+		t.Fatal(code)
+	}
+	control.sendLine(`{"type":"inputShareCommand","command":"status"}`)
+	if state := control.expectType("inputShare")["state"]; state != "ready" {
+		t.Fatal(state)
+	}
 }

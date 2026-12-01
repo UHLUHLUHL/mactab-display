@@ -31,6 +31,7 @@ type InputShareDirectInfo struct {
 // Hello is the tablet's first control message (6.2). Unknown fields are
 // ignored. Refresh rates are floats: Android reports values like 120.00001.
 type Hello struct {
+	PeerFingerprint  string                `json:"-"`
 	Type             string                `json:"type"`
 	Proto            int                   `json:"proto"`
 	Device           string                `json:"device"`
@@ -175,10 +176,12 @@ type Display interface {
 // InputShareReply describes the state of the standalone Mac Input Share
 // helper returned to a tablet connecting with Mode == "inputshare".
 type InputShareReply struct {
-	State       string `json:"state"`
-	Status      string `json:"status,omitempty"`
-	DeviceLabel string `json:"deviceLabel,omitempty"`
-	Message     string `json:"message,omitempty"`
+	Transport       string `json:"transport,omitempty"`
+	TransportReason string `json:"transportReason,omitempty"`
+	State           string `json:"state"`
+	Status          string `json:"status,omitempty"`
+	DeviceLabel     string `json:"deviceLabel,omitempty"`
+	Message         string `json:"message,omitempty"`
 }
 
 // Server is the v2 control server. One tablet session is active at a
@@ -398,12 +401,24 @@ func (s *Server) handle(nc net.Conn) {
 		return
 	}
 	var h Hello
-	if err := json.Unmarshal(sc.Bytes(), &h); err != nil || h.Type != "hello" {
+	if err := json.Unmarshal(sc.Bytes(), &h); err != nil || (h.Type != "hello" && h.Type != "inputShareRecovery") {
 		c.sendError("unexpected", "hello expected")
 		return
 	}
 	if h.Proto != 2 {
 		c.sendError("proto_mismatch", fmt.Sprintf("server speaks proto 2, got %d", h.Proto))
+		return
+	}
+	h.PeerFingerprint = tabFP
+	// A background renewal must never replace a display or interactive control session.
+	if h.Type == "inputShareRecovery" {
+		if s.TLS == nil || s.Pairs == nil || !s.Pairs.Contains(tabFP) || s.OnInputShare == nil ||
+			h.InputShareDirect == nil || h.InputShareDirect.Fingerprint != tabFP {
+			c.sendError("not_approved", "paired input-share tablet required")
+			return
+		}
+		reply := s.OnInputShare(ctx, h, nc.RemoteAddr(), "recover")
+		_ = c.send(map[string]string{"type": "inputShareRecovery", "state": reply.State})
 		return
 	}
 	log.Printf("control: hello from %s (%s, app %s, panel %dx%d)", nc.RemoteAddr(), h.Device, h.App, h.Panel.Width, h.Panel.Height)
@@ -861,11 +876,14 @@ func (c *conn) runInputShare(sc *bufio.Scanner, h Hello) {
 		select {
 		case r := <-replies:
 			if err := c.send(map[string]any{
-				"type":        "inputShare",
-				"state":       r.State,
-				"status":      r.Status,
-				"deviceLabel": r.DeviceLabel,
-				"message":     r.Message,
+				"type":            "inputShare",
+				"state":           r.State,
+				"status":          r.Status,
+				"deviceLabel":     r.DeviceLabel,
+				"transport":       r.Transport,
+				"transportReason": r.TransportReason,
+				"directRecovery":  true,
+				"message":         r.Message,
 			}); err != nil {
 				return
 			}

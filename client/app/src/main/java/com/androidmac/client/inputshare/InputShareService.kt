@@ -19,6 +19,8 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import com.androidmac.client.BuildConfig
+import com.androidmac.client.control.ControlClient
+import com.androidmac.client.security.TrustedMacs
 import com.androidmac.client.security.Identity
 import org.json.JSONObject
 import rikka.shizuku.Shizuku
@@ -31,6 +33,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
@@ -68,6 +71,8 @@ class InputShareService : Service() {
             private set
         @Volatile var workerReady = false
             private set
+        @Volatile var directConnected = false
+            private set
         @Volatile var statusText = "중지됨"
             private set
         @Volatile var onStateChanged: (() -> Unit)? = null
@@ -82,11 +87,14 @@ class InputShareService : Service() {
             isShizukuAvailable() && runCatching { Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED }.getOrDefault(false)
 
         /** Issues a short-lived (30s) single-use in-memory token. Never persisted to disk. */
-        fun issueEndpoint(): DirectEndpoint? {
-            if (!isRunning || listenPort <= 0) return null
+        fun issueEndpoint(forRecovery: Boolean = false): DirectEndpoint? {
+            if (!isRunning || !workerReady || listenPort <= 0) return null
             val raw = ByteArray(32).also { SecureRandom().nextBytes(it) }
             val hex = raw.joinToString("") { "%02x".format(it) }
             synchronized(tokenLock) {
+                // Give a foreground handoff or a previous offer time to complete.
+                if (forRecovery && pendingToken != null &&
+                    pendingTokenExpiresNs - System.nanoTime() > TOKEN_TTL_NS - 7_000_000_000L) return null
                 pendingToken = hex
                 pendingTokenExpiresNs = System.nanoTime() + TOKEN_TTL_NS
             }
@@ -132,7 +140,15 @@ class InputShareService : Service() {
             context.startForegroundService(intent)
         }
 
+        fun rememberRecoveryHost(context: Context, host: String, port: Int, fingerprint: String) {
+            val prefs = context.getSharedPreferences("input_share_recovery", Context.MODE_PRIVATE)
+            if (prefs.getString("host", null) == host && prefs.getInt("port", 0) == port &&
+                prefs.getString("fingerprint", null) == fingerprint) return
+            prefs.edit().putString("host", host).putInt("port", port).putString("fingerprint", fingerprint).apply()
+        }
+
         fun stop(context: Context) {
+            context.getSharedPreferences("input_share_recovery", Context.MODE_PRIVATE).edit().clear().apply()
             if (!isRunning) return
             val intent = Intent(context, InputShareService::class.java).setAction(ACTION_STOP)
             context.startService(intent)
@@ -143,6 +159,9 @@ class InputShareService : Service() {
     private val acceptExec = Executors.newSingleThreadExecutor { r -> Thread(r, "mactab-direct-accept").apply { isDaemon = true } }
     private val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "mactab-direct-worker").apply { isDaemon = true } }
     private val stopped = AtomicBoolean(false)
+    private val recoveryExec = Executors.newSingleThreadScheduledExecutor()
+    private var recoveryTask: java.util.concurrent.ScheduledFuture<*>? = null
+    @Volatile private var recoveryClient: ControlClient? = null
 
     @Volatile private var worker: IInputWorker? = null
     @Volatile private var serverSocket: SSLServerSocket? = null
@@ -238,12 +257,16 @@ class InputShareService : Service() {
         Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
         bindShizukuWorker()
         startTlsServer()
+        scheduleRecovery(2)
         registerNetworkWatcher()
         return START_STICKY
     }
 
     override fun onDestroy() {
         stopped.set(true)
+        synchronized(this) { recoveryTask?.cancel(false); recoveryExec.shutdownNow() }
+        recoveryClient?.close()
+        directConnected = false
         isRunning = false
         workerReady = false
         listenPort = 0
@@ -269,16 +292,83 @@ class InputShareService : Service() {
                 NotificationChannel(CHANNEL_ID, "MacTab 직접 입력 공유", NotificationManager.IMPORTANCE_LOW)
             )
         }
-        val notif = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("MacTab 입력 공유 (직접 TLS)")
-            .setContentText("Mac 키보드·마우스·트랙패드 직접 연결 유지 중")
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setOngoing(true)
-            .build()
+        val notif = directNotification()
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
             startForeground(NOTIF_ID, notif)
+        }
+    }
+
+    private fun directNotification(): Notification = Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("MacTab 입력 공유 (직접 TLS)")
+            .setContentText(if (directConnected) "Mac과 직접 연결됨" else "Mac의 직접 연결 대기 중")
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setOngoing(true)
+            .build()
+
+    private fun setDirectConnected(value: Boolean) {
+        directConnected = value
+        if (!stopped.get()) runCatching {
+            getSystemService(NotificationManager::class.java).notify(NOTIF_ID, directNotification())
+        }
+        if (!value) scheduleRecovery(1)
+        onStateChanged?.invoke()
+    }
+
+    @Synchronized private fun scheduleRecovery(delaySeconds: Long) {
+        if (stopped.get() || directConnected) return
+        recoveryTask?.cancel(false)
+        recoveryTask = recoveryExec.schedule({
+            if (directConnected || stopped.get()) return@schedule
+            val next = try {
+                if (workerReady) offerRecovery() else {
+                    refreshWorker()
+                    6L
+                }
+            } catch (_: Exception) {
+                12L
+            }
+            scheduleRecovery(next)
+        }, delaySeconds, TimeUnit.SECONDS)
+    }
+
+    private fun refreshWorker() {
+        if (!hasShizukuPermission() || stopped.get()) return
+        val current = worker
+        if (current == null) {
+            bindShizukuWorker()
+        } else if (JSONObject(current.initDevices()).optBoolean("ok") && current === worker) {
+            workerReady = true
+            updateStatus("직접 TLS (Shizuku) 준비됨")
+        }
+    }
+
+    // This one-shot request never takes ownership of the Mac's foreground control session.
+    private fun offerRecovery(): Long {
+        val prefs = getSharedPreferences("input_share_recovery", Context.MODE_PRIVATE)
+        val host = prefs.getString("host", null) ?: return 5
+        val fp = prefs.getString("fingerprint", null) ?: return 5
+        if (!TrustedMacs(this).contains(fp)) return 15
+        synchronized(tokenLock) {
+            if (pendingToken != null && pendingTokenExpiresNs - System.nanoTime() >
+                TOKEN_TTL_NS - 7_000_000_000L) return 2
+        }
+        val client = ControlClient()
+        recoveryClient = client
+        try {
+            if (stopped.get()) return 15
+            client.connect(host, prefs.getInt("port", 9000), readTimeoutMs = 4000)
+            if (client.macFingerprint != fp || directConnected || stopped.get() ||
+                prefs.getString("fingerprint", null) != fp || !TrustedMacs(this).contains(fp)) return 15
+            val ep = issueEndpoint(forRecovery = true) ?: return 2
+            client.send(JSONObject().put("type", "inputShareRecovery").put("proto", 2)
+                .put("device", Build.MODEL).put("inputShareDirect", JSONObject()
+                    .put("port", ep.port).put("fingerprint", ep.fingerprint).put("token", ep.token)))
+            return if (client.read().optString("state") == "offered") 3 else 10
+        } finally {
+            client.close()
+            recoveryClient = null
         }
     }
 
@@ -370,7 +460,7 @@ class InputShareService : Service() {
                 queue.offer(JSONObject().put("type", "rejected").put("reason", "shizuku_unavailable").toString())
                 return
             }
-            w.initDevices()
+            if (!JSONObject(w.initDevices()).optBoolean("ok")) return
             val probe = JSONObject(w.probe())
             queue.offer(
                 probe
@@ -379,6 +469,7 @@ class InputShareService : Service() {
                     .put("deviceName", Build.MODEL)
                     .toString()
             )
+            setDirectConnected(true)
             Log.i(TAG, "Direct TLS client authenticated from ${sock.remoteSocketAddress}")
 
             while (!stopped.get() && !sock.isClosed) {
@@ -390,7 +481,10 @@ class InputShareService : Service() {
         } catch (e: Exception) {
             Log.i(TAG, "Direct TLS client disconnected: ${e.javaClass.simpleName}: ${e.message}")
         } finally {
-            runCatching { worker?.releaseAll() }
+            if (directConnected) {
+                setDirectConnected(false)
+                runCatching { worker?.releaseAll() }
+            }
             queue.offer("__EOF__")
             runCatching { sock.close() }
             writerThread?.interrupt()

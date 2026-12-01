@@ -78,6 +78,17 @@ final class CoreTests {
         checkEqual(f.filter(Point(-952,-40)),Point(5,0))
         checkEqual(f.pending,Point(0,0))
     }
+    func testTabletEntryMotion() {
+        var budget = EntryMotionBudget()
+        checkNil(budget.take(Point(0, 2640), sampleTime: 1, acknowledgement: 25_000_000))
+        checkEqual(budget.take(Point(0, 3), sampleTime: 24_000_000, acknowledgement: 25_000_000), Point(0, 3))
+        checkEqual(budget.take(Point(0, -2640), sampleTime: 25_000_000, acknowledgement: 25_000_000), Point(0, -9))
+        checkNil(budget.take(Point(0, 20), sampleTime: 25_000_000, acknowledgement: 25_000_000))
+        var owner = Ownership()
+        owner.resume(after: 720)
+        checkEqual(owner.enter(now: 1), 721)
+    }
+
     func testSlowBoundaryPushToleratesHorizontalStalls() {
         var l = Layout(); l.edge = .bottom
         checkNotNil(l.boundaryPoint(at:Point(-720,999),mac:mac,width:2960,height:1848))
@@ -118,6 +129,7 @@ enum CoreChecks {
         t.testEdgeRequiresContinuedPushAndCancelsStaleContact()
         t.testWarpDisplacementNeverBecomesRemoteMotionOrReturnIntent()
         t.testSlowBoundaryPushToleratesHorizontalStalls()
-        print("PASS: 9 core checks (four edges, offsets, portrait, ownership, deadlines, keyboard, edge push, slow boundary, warp regression)")
+        t.testTabletEntryMotion()
+        print("PASS: 10 core checks (four edges, offsets, portrait, ownership, deadlines, keyboard, edge push, slow boundary, warp regression)")
     }
 }

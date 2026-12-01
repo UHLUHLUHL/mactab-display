@@ -64,6 +64,8 @@ class InputShareActivity : AppCompatActivity() {
     private var currentState = "connecting"
     private var currentStatus = "맥에 연결하는 중…"
     private var currentDeviceLabel = ""
+    private var currentTransport = ""
+    private var transportReason = ""
     private var macTrusted = false
     private var pairedNow = false
     private var actionInFlight = false
@@ -238,8 +240,8 @@ class InputShareActivity : AppCompatActivity() {
                 }
                 launch {
                     while (true) {
-                        delay(1100)
-                        if (currentState == "starting") {
+                        delay(if (currentState == "ready") 2500 else 1100)
+                        if (currentState == "starting" || (currentState == "ready" && !actionInFlight)) {
                             sendControl(JSONObject().put("type", "inputShareCommand").put("command", "status"))
                         }
                     }
@@ -333,11 +335,21 @@ class InputShareActivity : AppCompatActivity() {
                 val state = m.optString("state", "starting")
                 val status = m.optString("status", "")
                 val message = m.optString("message", status)
-                currentDeviceLabel = m.optString("deviceLabel", "")
+                val deviceLabel = m.optString("deviceLabel", "")
+                val routeChanged = deviceLabel != currentDeviceLabel || currentTransport != m.optString("transport") ||
+                    transportReason != m.optString("transportReason")
+                currentDeviceLabel = deviceLabel
+                currentTransport = m.optString("transport")
+                transportReason = m.optString("transportReason")
+                if (!actionInFlight && m.optBoolean("directRecovery") && state != "stopped" &&
+                    (macTrusted || pairedNow)) {
+                    InputShareService.rememberRecoveryHost(this, host, port, client.macFingerprint)
+                    if (!InputShareService.isRunning && InputShareService.hasShizukuPermission()) InputShareService.start(this)
+                }
                 if (state == "stopped") {
                     stopAck?.complete(Unit)
                 }
-                applyState(state, status, message)
+                if (routeChanged || state != currentState || message.ifEmpty { status } != currentStatus) applyState(state, status, message)
             }
             "heartbeat" -> Unit
             "bye" -> {
@@ -447,21 +459,23 @@ class InputShareActivity : AppCompatActivity() {
                 append("연결 기기: ").append(currentDeviceLabel)
             }
             if (isNotEmpty()) append("\n")
-            when {
-                InputShareService.isRunning && InputShareService.workerReady -> append("전송 경로: 직접 TLS (Shizuku)")
-                needsShizukuPerm -> append("전송 경로: Shizuku 권한 미허용 (허용 시 직접 TLS 전환)")
-                InputShareService.isRunning -> append("전송 경로: 직접 TLS 준비 중…")
-                else -> append("전송 경로: ADB 폴백")
+            val route = when {
+                currentState == "ready" && InputShareService.directConnected && currentTransport != "adb" -> "직접 TLS (Shizuku)"
+                currentState == "ready" && (currentTransport == "adb" || currentDeviceLabel.contains("ADB")) -> "ADB 폴백"
+                currentState == "ready" && currentTransport == "direct" -> "직접 연결 상태 확인 중"
+                else -> "연결 상태 확인 중"
             }
+            append("전송 경로: ").append(route)
+            if (transportReason.isNotEmpty()) append("\n최근 경로 변경: ").append(transportReason)
         }
         stateDetail.text = statusSummary.ifEmpty { "상태를 확인하는 중입니다." }
 
         guideText.text = when (currentState) {
             "ready" -> {
-                if (InputShareService.isRunning && InputShareService.workerReady) {
+                if (InputShareService.directConnected && currentTransport != "adb") {
                     "직접 TLS (Shizuku)로 연결되어 있습니다. 홈 화면으로 나가거나 다른 앱을 열어도 맥의 키보드·마우스·트랙패드로 조작할 수 있습니다.\n장시간 사용 시 설정 → 애플리케이션 → MacTab → 배터리를 '제한 없음'으로 두면 안정적입니다."
                 } else if (needsShizukuPerm) {
-                    "현재 ADB 폴백으로 연결되어 있습니다. 아래 [Shizuku 권한 허용]을 누르면 무선 ADB 없이 더 빠른 직접 TLS로 전환됩니다."
+                    "Shizuku 권한이 필요합니다. 아래 [Shizuku 권한 허용]을 누르면 무선 ADB 없이 더 빠른 직접 TLS로 전환됩니다."
                 } else {
                     "이제 홈 화면으로 나가거나 다른 앱을 열어도 맥의 키보드·마우스·트랙패드로 조작할 수 있습니다.\n맥 화면 가장자리에서 커서를 넘겨 주세요."
                 }

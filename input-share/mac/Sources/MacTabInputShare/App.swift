@@ -285,6 +285,12 @@ final class ShareWindow: NSWindowController {
         exchangeStatus.stringValue = controller.exchange.status
         if let pane = desktopPane {pane.refresh();return}
         statusLabel.stringValue = controller.validLayout ? controller.status : "다른 Mac 화면과 겹칩니다. 상대 기기를 바깥쪽 가장자리로 옮기세요."
+        if !DesktopBuild.standalone, let active = controller.activeDeviceLabel, controller.ready {
+            statusLabel.stringValue += "\n" + active
+            if controller.activeTransport == "adb", let reason = controller.transportReason {
+                statusLabel.stringValue += " · " + reason
+            }
+        }
         if controller.usingFreeArrangement {
             let mode = controller.isClamshellMode ? "클램쉘 모드" : "노트북 내장 화면 포함"
             let hiddenCount = controller.hiddenRemoteMonitorIDs.count
@@ -382,7 +388,7 @@ final class ShareWindow: NSWindowController {
         }
         if let idx = selectedIdx, entries.indices.contains(idx) {
             devices.selectItem(at: idx)
-            if !DesktopBuild.standalone || !controller.enabled { applySelectedEntry(entries[idx]) }
+            if !controller.enabled { applySelectedEntry(entries[idx]) }
         }
         connectionButton.isEnabled = !entries.isEmpty || controller.enabled
         if DesktopBuild.standalone { refresh() }
