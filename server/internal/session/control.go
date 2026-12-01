@@ -19,15 +19,25 @@ import (
 	"github.com/luke/android-mac/server/internal/video"
 )
 
+// InputShareDirectInfo carries the tablet's direct TLS 1.3 input-share endpoint
+// (hosted by the Android client with Shizuku Binder worker) over the already-authenticated
+// MacTab control channel.
+type InputShareDirectInfo struct {
+	Port        int    `json:"port"`
+	Fingerprint string `json:"fingerprint"`
+	Token       string `json:"token"`
+}
+
 // Hello is the tablet's first control message (6.2). Unknown fields are
 // ignored. Refresh rates are floats: Android reports values like 120.00001.
 type Hello struct {
-	Type             string `json:"type"`
-	Proto            int    `json:"proto"`
-	Device           string `json:"device"`
-	App              string `json:"app"`
-	Mode             string `json:"mode,omitempty"`
-	InputShareAction string `json:"inputShareAction,omitempty"`
+	Type             string                `json:"type"`
+	Proto            int                   `json:"proto"`
+	Device           string                `json:"device"`
+	App              string                `json:"app"`
+	Mode             string                `json:"mode,omitempty"`
+	InputShareAction string                `json:"inputShareAction,omitempty"`
+	InputShareDirect *InputShareDirectInfo `json:"inputShareDirect,omitempty"`
 	Panel            struct {
 		Width          int       `json:"width"`
 		Height         int       `json:"height"`
@@ -106,9 +116,10 @@ type sessionMsg struct {
 }
 
 type incoming struct {
-	Type         string `json:"type"`
-	Command      string `json:"command"`
-	ConfigID     uint16 `json:"configId"`
+	Type             string                `json:"type"`
+	Command          string                `json:"command"`
+	InputShareDirect *InputShareDirectInfo `json:"inputShareDirect,omitempty"`
+	ConfigID         uint16                `json:"configId"`
 	LastStateSeq uint32 `json:"lastStateSeq"`
 	LastGoodID   uint32 `json:"lastGoodFrameId"`
 	Code         string `json:"code"`
@@ -779,15 +790,16 @@ func (c *conn) runInputShare(sc *bufio.Scanner, h Hello) {
 	}()
 
 	type cmdReq struct {
-		cmd string
-		ctx context.Context
+		cmd    string
+		direct *InputShareDirectInfo
+		ctx    context.Context
 	}
 	cmdQueue := make(chan cmdReq, 4)
 	defer close(cmdQueue)
 
 	var cmdMu sync.Mutex
 	var activeCancel context.CancelFunc
-	enqueue := func(cmd string) {
+	enqueue := func(cmd string, direct *InputShareDirectInfo) {
 		if cmd == "" {
 			cmd = "start"
 		}
@@ -799,7 +811,7 @@ func (c *conn) runInputShare(sc *bufio.Scanner, h Hello) {
 		activeCancel = cancel
 		cmdMu.Unlock()
 		select {
-		case cmdQueue <- cmdReq{cmd: cmd, ctx: ctx}:
+		case cmdQueue <- cmdReq{cmd: cmd, direct: direct, ctx: ctx}:
 		default:
 			cancel()
 		}
@@ -818,7 +830,11 @@ func (c *conn) runInputShare(sc *bufio.Scanner, h Hello) {
 			if req.ctx.Err() != nil {
 				continue
 			}
-			r := s.OnInputShare(req.ctx, h, c.nc.RemoteAddr(), req.cmd)
+			reqHello := h
+			if req.direct != nil {
+				reqHello.InputShareDirect = req.direct
+			}
+			r := s.OnInputShare(req.ctx, reqHello, c.nc.RemoteAddr(), req.cmd)
 			if req.ctx.Err() != nil {
 				continue
 			}
@@ -834,7 +850,7 @@ func (c *conn) runInputShare(sc *bufio.Scanner, h Hello) {
 	if initial == "" {
 		initial = "start"
 	}
-	enqueue(initial)
+	enqueue(initial, h.InputShareDirect)
 
 	heartbeat := time.NewTicker(hbi)
 	defer heartbeat.Stop()
@@ -865,7 +881,7 @@ func (c *conn) runInputShare(sc *bufio.Scanner, h Hello) {
 			}
 			switch m.Type {
 			case "inputShareCommand":
-				enqueue(m.Command)
+				enqueue(m.Command, m.InputShareDirect)
 			case "heartbeat":
 			case "bye":
 				log.Printf("control: tablet input-share said bye (%s)", m.Reason)

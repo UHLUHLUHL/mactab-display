@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Network
 import Security
@@ -5,7 +6,12 @@ import Security
 struct TabletDevice: Equatable {
     let serial: String
     let model: String
-    var label: String { "\(model) · \(serial)" }
+    var label: String { "\(model) · \(serial) (ADB 폴백)" }
+}
+
+struct ADBPairingService: Equatable {
+    let instance: String
+    let endpoint: String
 }
 
 enum ShareError: LocalizedError {
@@ -45,6 +51,7 @@ final class ADBTransport {
     /// Stops the private ADB server (on quit); the shared server is left alone.
     static func stopServer() { _ = try? command(["kill-server"], timeout: 3) }
     private static var wirelessError: String?
+    private(set) static var lastAuthRejected = false
     static var helper: URL? {
         if let p = ProcessInfo.processInfo.environment["INPUT_SHARE_HELPER"] { return URL(fileURLWithPath: p) }
         return Bundle.main.url(forResource: "input-share-helper", withExtension: "jar")
@@ -103,20 +110,34 @@ final class ADBTransport {
         log("wireless: browse \(browse.count) bytes")
         let instances = Set(matches(#"\bAdd\s+\d+\s+\d+\s+local\.\s+_adb-tls-connect\._tcp\.\s+(\S+)"#, in: browse))
         var connected = false
-        wirelessError = nil; noRoute = false
+        wirelessError = nil; noRoute = false; lastAuthRejected = false
+        let serverPID = privateServerPID()
         for instance in instances.sorted() where !known.contains(where: { $0.serial.hasPrefix(instance) }) {
             let details = run(dnsSD, ["-L", instance, "_adb-tls-connect._tcp", "local."], timeout: 2.5, until: #"can be reached at"#)
             guard let reach = matches(#"can be reached at ([^\s:]+):(\d+)"#, in: details, groups: 2).first else { continue }
             let resolved = run(dnsSD, ["-G", "v4", reach[0]], timeout: 2.5, until: #"(?:\d{1,3}\.){3}\d{1,3}"#)
             let ip = matches(#"\b((?:\d{1,3}\.){3}\d{1,3})\b"#, in: resolved).first ?? reach[0]
+            let portNum = UInt16(reach[1]) ?? 0
             let endpoint = "\(ip):\(reach[1])"
             log("wireless: \(instance) → \(endpoint)")
+            let attemptAt = Date()
             let out = (try? command(["connect", endpoint], timeout: 8)) ?? ""
             log("wireless: connect \(out.trimmingCharacters(in: .whitespacesAndNewlines))")
             guard out.contains("connected to") else {
                 if out.contains("No route to host") {
                     noRoute = true
                     wirelessError = "갤탭(\(ip))에 접근하지 못했습니다 · 시스템 설정 > 개인정보 보호 및 보안 > 로컬 네트워크에서 MacTab Input Share를 켜 주세요"
+                } else if portNum > 0, canConnectTCP(host: ip, port: portNum, timeoutMs: 1200) {
+                    // TCP reached the wireless debugging port, but `adb connect` failed.
+                    // Both shared (5037) and private (5047) ADB servers write to the same adb.<uid>.log,
+                    // so only classify as auth rejection when timestamp + server PID + target endpoint/instance match.
+                    let pid = serverPID ?? privateServerPID()
+                    if hasMatchingTLSAuthError(since: attemptAt.addingTimeInterval(-2.0), serverPID: pid, endpoint: endpoint, instance: instance) {
+                        lastAuthRejected = true
+                        wirelessError = "갤탭(\(ip)) 무선 디버깅 인증이 거부됐습니다 (SSLV3_ALERT_CERTIFICATE_UNKNOWN) · ‘무선 ADB 페어링’으로 다시 연결하세요"
+                    } else {
+                        wirelessError = "갤탭(\(ip)) 무선 디버깅 포트에 닿았지만 ADB 연결에 실패했습니다 · ‘무선 ADB 페어링’을 시도하거나 무선 디버깅을 확인하세요"
+                    }
                 }
                 continue
             }
@@ -125,6 +146,122 @@ final class ADBTransport {
             if model.hasPrefix("SM-X") { connected = true } else { _ = try? command(["disconnect", endpoint], timeout: 4) }
         }
         return connected
+    }
+
+    static func discoverPairingServices(completion: @escaping ([ADBPairingService]) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let dnsSD = URL(fileURLWithPath: "/usr/bin/dns-sd")
+            let browse = run(dnsSD, ["-B", "_adb-tls-pairing._tcp", "."], timeout: 2.5)
+            let instances = Set(matches(#"\bAdd\s+\d+\s+\d+\s+local\.\s+_adb-tls-pairing\._tcp\.\s+(\S+)"#, in: browse))
+            var found: [ADBPairingService] = []
+            for instance in instances.sorted() {
+                let details = run(dnsSD, ["-L", instance, "_adb-tls-pairing._tcp", "local."], timeout: 2.5, until: #"can be reached at"#)
+                guard let reach = matches(#"can be reached at ([^\s:]+):(\d+)"#, in: details, groups: 2).first else { continue }
+                let resolved = run(dnsSD, ["-G", "v4", reach[0]], timeout: 2.5, until: #"(?:\d{1,3}\.){3}\d{1,3}"#)
+                let ip = matches(#"\b((?:\d{1,3}\.){3}\d{1,3})\b"#, in: resolved).first ?? reach[0]
+                found.append(ADBPairingService(instance: instance, endpoint: "\(ip):\(reach[1])"))
+            }
+            DispatchQueue.main.async { completion(found) }
+        }
+    }
+
+    static func pairWireless(endpoint: String, code: String, completion: @escaping (Result<String, Error>) -> Void) {
+        let ep = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCode = code.filter(\.isNumber)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { () -> String in
+                guard !ep.isEmpty, cleanCode.count == 6 else {
+                    throw ShareError.message("IP:포트와 6자리 페어링 코드를 입력하세요.")
+                }
+                let out = try command(["pair", ep, cleanCode], timeout: 15)
+                let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.lowercased().contains("successfully paired") else {
+                    throw ShareError.message(trimmed.isEmpty ? "무선 ADB 페어링에 실패했습니다." : trimmed)
+                }
+                wirelessLock.lock()
+                lastWirelessTry = .distantPast
+                lastAuthRejected = false
+                wirelessError = nil
+                wirelessLock.unlock()
+                return trimmed
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    private static func privateServerPID() -> Int? {
+        let lsof = URL(fileURLWithPath: "/usr/sbin/lsof")
+        guard FileManager.default.isExecutableFile(atPath: lsof.path) else { return nil }
+        let out = run(lsof, ["-nP", "-iTCP:\(serverPort)", "-sTCP:LISTEN", "-t"], timeout: 1.5)
+        return out.split(whereSeparator: \.isNewline).compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }.first
+    }
+
+    private static func canConnectTCP(host: String, port: UInt16, timeoutMs: Int32) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        let old = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, old | O_NONBLOCK)
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else { return false }
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if rc != 0 && errno != EINPROGRESS { return false }
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        guard poll(&pfd, 1, timeoutMs) > 0, (pfd.revents & Int16(POLLOUT)) != 0 else { return false }
+        var errVal: Int32 = 0
+        var errLen = socklen_t(MemoryLayout<Int32>.size)
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, &errVal, &errLen)
+        return errVal == 0
+    }
+
+    /// Reads only the tail of `$TMPDIR/adb.<uid>.log` and verifies timestamp, server PID, and target match.
+    private static func hasMatchingTLSAuthError(since: Date, serverPID: Int?, endpoint: String, instance: String) -> Bool {
+        let logURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("adb.\(getuid()).log")
+        guard let fh = try? FileHandle(forReadingFrom: logURL) else { return false }
+        defer { try? fh.close() }
+        let fileSize = fh.seekToEndOfFile()
+        let readLen: UInt64 = min(fileSize, 65536)
+        fh.seek(toFileOffset: fileSize - readLen)
+        let tail = String(decoding: fh.readDataToEndOfFile(), as: UTF8.self)
+        let lines = tail.split(separator: "\n").map(String.init)
+        let cal = Calendar.current
+        let year = cal.component(.year, from: since)
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+
+        // ADB log format: `MM-DD HH:MM:SS.mmm <pid> <tid> <lvl> adb : ...`
+        // A TLS error line is immediately followed (same PID/TID) by a transport line mentioning endpoint or instance.
+        for i in lines.indices {
+            let line = lines[i]
+            let isAuthErr = line.contains("SSLV3_ALERT_CERTIFICATE_UNKNOWN") ||
+                line.contains("CERTIFICATE_UNKNOWN") ||
+                line.contains("failed to authenticate")
+            guard isAuthErr else { continue }
+            let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+            guard parts.count >= 4, let linePID = Int(parts[2]) else { continue }
+            if let serverPID, linePID != serverPID { continue }
+            let tsStr = "\(year)-\(parts[0]) \(parts[1])"
+            if let ts = df.date(from: tsStr), ts < since { continue }
+            let windowEnd = min(lines.count - 1, i + 3)
+            for j in i...windowEnd {
+                let candidate = lines[j]
+                if candidate.contains(endpoint) || candidate.contains(instance) {
+                    let cParts = candidate.split(separator: " ", omittingEmptySubsequences: true)
+                    if cParts.count >= 3, Int(cParts[2]) == linePID {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
     }
 
     private static func log(_ s: String) { if ProcessInfo.processInfo.environment["MACTAB_ADB_DEBUG"] != nil { FileHandle.standardError.write((s + "\n").data(using: .utf8)!) } }
@@ -210,7 +347,7 @@ final class ADBTransport {
                 let remote = "/data/local/tmp/\(name).jar"; self.remotePath = remote
                 self.status("갤탭 입력 장치 준비 중")
                 _ = try Self.command(["-s", target.serial, "push", jar.path, remote])
-                let p = Process(); p.executableURL = Self.adb
+                let p = Process(); p.executableURL = Self.adb; p.environment = Self.adbEnvironment()
                 p.arguments = ["-P", Self.serverPort, "-s", target.serial, "shell", "CLASSPATH=\(remote)", "app_process", "/", "com.mactab.inputshare.Main", name, token]
                 let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
                 self.helperProcess = p; self.helperOutput = pipe
@@ -330,9 +467,19 @@ final class ADBTransport {
         port = nil; remotePath = nil; device = nil; buffer.removeAll(); pendingSends = 0; fastPing = false
     }
 
+    private static func adbEnvironment() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        env["HOME"] = home
+        if env["ANDROID_USER_HOME"] == nil || env["ANDROID_USER_HOME"]?.isEmpty == true {
+            env["ANDROID_USER_HOME"] = home + "/.android"
+        }
+        return env
+    }
+
     private static func command(_ args: [String], timeout: TimeInterval = 10) throws -> String {
         guard FileManager.default.isExecutableFile(atPath: adb.path) else { throw ShareError.message("ADB 경로를 찾지 못했습니다: \(adb.path)") }
-        let p = Process(); p.executableURL = adb; p.arguments = ["-P", serverPort] + args
+        let p = Process(); p.executableURL = adb; p.arguments = ["-P", serverPort] + args; p.environment = adbEnvironment()
         let output = Pipe(); p.standardOutput = output; p.standardError = output
         let deadline = DispatchWorkItem { if p.isRunning { p.terminate() } }
         try p.run(); DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: deadline)

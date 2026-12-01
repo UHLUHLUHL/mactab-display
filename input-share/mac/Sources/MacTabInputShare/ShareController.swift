@@ -70,6 +70,7 @@ final class ShareController {
     var targetWidth: Double { activeTargetMonitor?.width ?? tabletWidth }
     var targetHeight: Double { activeTargetMonitor?.height ?? tabletHeight }
     var selectedDevice: TabletDevice?
+    var selectedDirectTablet: DirectTabletTarget?
     var selectedPeer: NetworkPeer?
     let settings: UserDefaults
     let isPreview: Bool
@@ -125,7 +126,10 @@ final class ShareController {
     var isRemote: Bool { owner.state == .remote }
     var isEntering: Bool { owner.state == .entering }
     private let transport = ADBTransport()
+    private let directTablet = DirectTabletTransport()
     private let netTransport = NetworkTransport()
+    private var directFallbackPending = false
+    private var directFallbackModel: String?
     let exchange = ExchangeBroker()
     var sharesClipboard = true {
         didSet { settings.set(sharesClipboard,forKey:"sharesClipboard"); syncExchange(); onUpdate?() }
@@ -186,6 +190,10 @@ final class ShareController {
     private var reconnectAttempt = 0
     private var retryGeneration = 0
     private var manualStop = false
+    /// Peers whose authentication the user stopped (cancelled, wrong key). Automatic connection skips them
+    /// until the deadline or until the user connects to them directly; keyed by "id:" and "name:".
+    private var authSuppressedUntil: [String: Date] = [:]
+    private static let authSuppression: TimeInterval = 12 * 60 * 60
     private var autoProbeInFlight = false
     private var lastAutoProbeAt = 0.0
     private var observations: [NSObjectProtocol] = []
@@ -254,9 +262,15 @@ final class ShareController {
         transport.onMessage = { [weak self] in self?.receive($0) }
         transport.onStatus = { [weak self] text in self?.setStatus(text) }
         transport.onFailure = { [weak self] text in self?.failed(text) }
+        directTablet.onMessage = { [weak self] in self?.receive($0) }
+        directTablet.onStatus = { [weak self] text in self?.setStatus(text) }
+        directTablet.onFailure = { [weak self] text in self?.failed(text) }
         netTransport.onMessage = { [weak self] in self?.receive($0) }
         netTransport.onStatus = { [weak self] text in self?.setStatus(text) }
         netTransport.onFailure = { [weak self] text in self?.failed(text) }
+        if !DesktopBuild.standalone {
+            _ = DirectTabletTransport.startDiscovery { _ in }
+        }
         if settings.object(forKey:"sharesClipboard") != nil { sharesClipboard = settings.bool(forKey:"sharesClipboard") }
         exchange.onUpdate = { [weak self] in self?.onUpdate?() }
         netTransport.onExchangeSession = { [weak self] hello, endpoint, fingerprint in
@@ -554,20 +568,56 @@ final class ShareController {
             var payload = message
             if payload["source"] == nil { payload["source"] = "mac" }
             netTransport.send(payload)
-        } else { transport.send(message) }
+        } else if selectedDirectTablet != nil {
+            if let type = message["type"] as? String {
+                if type == "enter", let ep = (message["epoch"] as? NSNumber)?.uint64Value {
+                    directTablet.setActiveEpoch(ep)
+                } else if type == "leave" {
+                    directTablet.setActiveEpoch(0)
+                }
+            }
+            directTablet.send(message)
+        } else {
+            transport.send(message)
+        }
     }
     private func setTransportInteractive(_ on: Bool) {
-        if selectedPeer != nil { netTransport.setInteractive(on) } else { transport.setInteractive(on) }
+        if selectedPeer != nil { netTransport.setInteractive(on) }
+        else if selectedDirectTablet != nil { directTablet.setInteractive(on, epoch: on ? owner.epoch : 0) }
+        else { transport.setInteractive(on) }
     }
     private func stopTransports() {
         exchange.stop()
         transport.stop()
+        directTablet.stop()
         netTransport.stop()
     }
 
+    private static func suppressionKeys(_ peer: NetworkPeer) -> [String] { ["id:\(peer.id)", "name:\(peer.name)"] }
+    private func isAuthSuppressed(_ peer: NetworkPeer) -> Bool {
+        let now = Date()
+        authSuppressedUntil = authSuppressedUntil.filter { $0.value > now }
+        return Self.suppressionKeys(peer).contains { authSuppressedUntil[$0] != nil }
+    }
+    private func suppressAuth(_ peer: NetworkPeer) {
+        let until = Date().addingTimeInterval(Self.authSuppression)
+        for key in Self.suppressionKeys(peer) { authSuppressedUntil[key] = until }
+    }
+    /// The user chose to connect: lift any automatic-connection pause for this peer.
     func start() {
+        if let peer = selectedPeer { for key in Self.suppressionKeys(peer) { authSuppressedUntil[key] = nil } }
+        beginConnection()
+    }
+    /// Discovery, wake and watchdog connections. Never reopens an authentication the user stopped.
+    @discardableResult
+    private func startAutomatically() -> Bool {
+        if let peer = selectedPeer, isAuthSuppressed(peer) { return false }
+        beginConnection()
+        return true
+    }
+    private func beginConnection() {
         guard !isPreview else { return }
-        guard selectedPeer != nil || selectedDevice != nil else { setStatus("먼저 연결할 기기(Galaxy Tab 또는 Windows PC)를 선택하세요"); return }
+        guard selectedPeer != nil || selectedDirectTablet != nil || selectedDevice != nil else { setStatus("먼저 연결할 기기(Galaxy Tab 또는 Windows PC)를 선택하세요"); return }
         manualStop = false
         lastFailureKind = nil
         enabled = true; ready = false; tabletLocked = false; retryGeneration += 1; reconnectAttempt = 0
@@ -575,17 +625,23 @@ final class ShareController {
         incomingControl.reconnect()
         remoteMonitors = []
         remoteMonitorTiles = []
-        remoteDeviceName = selectedPeer?.name
+        remoteDeviceName = selectedPeer?.name ?? selectedDirectTablet?.model
         returnToMac()
         stopTransports()
         if let peer = selectedPeer {
+            directFallbackPending = false
             settings.set(try? JSONEncoder().encode(peer), forKey: "lastNetworkPeer")
             settings.set("windows", forKey: "lastTargetKind")
             setStatus("\(peer.name)에 연결 중")
             netTransport.start(peer: peer)
-        } else if let device = selectedDevice {
+        } else if let target = selectedDirectTablet {
             settings.set("android", forKey: "lastTargetKind")
-            setStatus("갤탭에 연결 중")
+            setStatus("\(target.model)에 직접 TLS (Shizuku) 연결 중")
+            directTablet.start(target: target)
+        } else if let device = selectedDevice {
+            directFallbackPending = false
+            settings.set("android", forKey: "lastTargetKind")
+            setStatus("갤탭에 연결 중 (ADB 폴백)")
             transport.start(device: device)
         }
         syncWatchdog()
@@ -603,8 +659,21 @@ final class ShareController {
         onUpdate?()
     }
     /// MacTab asked for the Galaxy Tab (the tablet chose Input Share), so the target is the tablet even when
-    /// the last session was with a Windows PC.
-    func connectPreferred(preferredModel: String? = nil) {
+    /// the last session was with a Windows PC. Prefers a fresh short-lived Direct TLS handoff first, and
+    /// falls back cleanly to ADB when Shizuku/direct TLS is unavailable.
+    func connectPreferred(preferredModel: String? = nil, preferDirectHandoff: Bool = false) {
+        if let handoff = DirectTabletTransport.consumeHandoff() {
+            manualStop = false
+            lastFailureKind = nil
+            selectedPeer = nil
+            selectedDevice = nil
+            selectedDirectTablet = handoff
+            directFallbackPending = true
+            directFallbackModel = preferredModel ?? handoff.model
+            lastDiscoveredCount = max(lastDiscoveredCount ?? 0, 1)
+            start()
+            return
+        }
         if enabled && ready && selectedPeer == nil {
             lastFailureKind = nil
             onUpdate?()
@@ -612,21 +681,31 @@ final class ShareController {
         }
         manualStop = false
         lastFailureKind = nil
-        setStatus("연결 가능한 갤럭시탭을 찾는 중")
+        _ = preferDirectHandoff
+        connectViaADBFallback(preferredModel: preferredModel)
+    }
+
+    private func connectViaADBFallback(preferredModel: String? = nil, directFailureReason: String? = nil) {
+        directFallbackPending = false
+        selectedDirectTablet = nil
+        setStatus(directFailureReason == nil ? "연결 가능한 갤럭시탭을 찾는 중" : "직접 TLS 연결 불가 · ADB 폴백으로 전환 중")
         ADBTransport.devices { [weak self] result in
             guard let self else { return }
             switch result {
             case .failure(let error):
+                self.enabled = false
+                self.ready = false
                 self.lastDiscoveredCount = 0
                 self.lastFailureKind = "need_adb"
                 self.setStatus(error.localizedDescription)
+                self.syncWatchdog()
             case .success(let list):
                 self.lastDiscoveredCount = list.count
                 guard !list.isEmpty else {
                     self.enabled = false
                     self.ready = false
                     self.lastFailureKind = "need_adb"
-                    self.setStatus("연결된 기기 없음 · 갤탭의 무선 디버깅 확인")
+                    self.setStatus("연결된 기기 없음 · Shizuku 또는 무선 디버깅을 확인하세요")
                     self.syncWatchdog()
                     return
                 }
@@ -643,15 +722,18 @@ final class ShareController {
             }
         }
     }
+
     func autoConnectIfDiscovered(_ devices: [TabletDevice]) {
         lastDiscoveredCount = devices.count
         guard autoConnect, !enabled, !manualStop, !devices.isEmpty else { return }
-        if settings.string(forKey: "lastTargetKind") == "windows" || selectedPeer != nil {
+        // The MacTab helper connects to a Windows PC only when the user picks it in the menu; on its own it
+        // reaches only the Galaxy Tab.
+        if DesktopBuild.standalone, settings.string(forKey: "lastTargetKind") == "windows" || selectedPeer != nil {
             let peers = NetworkTransport.currentPeers()
             if !peers.isEmpty {
                 autoConnectPeersIfDiscovered(peers)
             } else if let peer = selectedPeer, Self.isValidNetworkPeer(peer) {
-                start()
+                startAutomatically()
             } else {
                 NetworkTransport.probeLANPeers(force: true)
             }
@@ -661,22 +743,26 @@ final class ShareController {
             selectedDevice = devices.first(where: { $0.model.hasPrefix("SM_X") }) ?? devices[0]
         }
         selectedPeer = nil
-        start()
+        selectedDirectTablet = nil
+        startAutomatically()
     }
     func autoConnectPeersIfDiscovered(_ peers: [NetworkPeer]) {
-        guard autoConnect, !enabled, !manualStop, !peers.isEmpty else { return }
+        guard DesktopBuild.standalone else { return }
+        guard autoConnect, !enabled, !manualStop else { return }
+        let candidates = peers.filter { !isAuthSuppressed($0) }
+        guard !candidates.isEmpty else { return }
         if settings.string(forKey: "lastTargetKind") == "android", (lastDiscoveredCount ?? 0) > 0 {
             return
         }
         let matched: NetworkPeer
-        if let current = selectedPeer, let found = peers.first(where: { $0.id == current.id || $0.name == current.name }) {
+        if let current = selectedPeer, let found = candidates.first(where: { $0.id == current.id || $0.name == current.name }) {
             matched = found
         } else {
-            matched = peers[0]
+            matched = candidates[0]
         }
         selectedDevice = nil
         selectedPeer = matched
-        start()
+        startAutomatically()
     }
     func requestPermission() {
         if !hasPermission {
@@ -790,9 +876,39 @@ final class ShareController {
         let lower = text.lowercased()
         lastFailureKind = (lower.contains("무선 디버깅") || lower.contains("adb") || lower.contains("offline") || lower.contains("not found") || lower.contains("no device")) ? "need_adb" : "error"
         let authenticationStopped = text.contains("연결 키") || text.contains("연결 확인을 취소")
-        if authenticationStopped { enabled = false; retryGeneration += 1 }
-        ready = false; returnToMac(); removeTap(); syncWatchdog(); setStatus(text)
-        if authenticationStopped { return }
+        if authenticationStopped {
+            enabled = false; retryGeneration += 1
+            if let peer = selectedPeer { suppressAuth(peer) }
+        }
+        let wasReady = ready
+        ready = false; returnToMac(); removeTap(); syncWatchdog()
+        if authenticationStopped {
+            setStatus("\(text) · 자동 연결을 멈췄습니다. ‘연결’을 누르면 다시 시도합니다")
+            return
+        }
+        if let direct = selectedDirectTablet {
+            if !wasReady && directFallbackPending {
+                connectViaADBFallback(preferredModel: directFallbackModel ?? direct.model, directFailureReason: text)
+                return
+            }
+            // Direct TLS tokens are single-use (30s TTL) issued by the authenticated MacTab control channel.
+            // If a direct session drops, check for a fresh handoff first; otherwise fall back to ADB or ask
+            // the tablet's MacTab app to reconnect cleanly.
+            if let fresh = DirectTabletTransport.consumeHandoff() {
+                selectedDirectTablet = fresh
+                setStatus("\(fresh.model)에 직접 TLS (Shizuku) 다시 연결 중")
+                directTablet.start(target: fresh)
+                return
+            }
+            selectedDirectTablet = nil
+            enabled = false
+            setStatus("직접 TLS 연결이 끊겼습니다 · 갤탭 MacTab 앱에서 다시 연결하거나 ADB 폴백을 사용하세요")
+            if autoReconnect {
+                connectViaADBFallback(preferredModel: direct.model, directFailureReason: text)
+            }
+            return
+        }
+        setStatus(text)
         guard autoReconnect else { return }
         if let peer = selectedPeer {
             reconnectAttempt += 1; retryGeneration += 1; let retry = retryGeneration
@@ -874,7 +990,7 @@ final class ShareController {
             tabletLocked = (m["locked"] as? Bool) ?? false
             lastFailureKind = nil
             if lastDiscoveredCount == nil || lastDiscoveredCount == 0 { lastDiscoveredCount = 1 }
-            ready = true; reconnectAttempt = 0; installTap()
+            ready = true; reconnectAttempt = 0; directFallbackPending = false; installTap()
             syncWatchdog()
             tabletOverlay = m["edgeOverlay"] as? Bool == true
             stableDeviceID = m["deviceId"] as? String
@@ -1031,20 +1147,15 @@ final class ShareController {
     private func tick() {
         if !enabled {
             if DesktopBuild.standalone { autoConnectPeersIfDiscovered(NetworkTransport.currentPeers()); return }
+            // Only the Galaxy Tab (ADB) is reached automatically here; Direct TLS sessions are started with
+            // fresh single-use tokens from the authenticated MacTab control channel.
             if autoConnect, !manualStop, !autoProbeInFlight, now - lastAutoProbeAt >= 2.0 {
                 lastAutoProbeAt = now
-                NetworkTransport.probeLANPeers(force: false)
-                let peers = NetworkTransport.currentPeers()
-                if !peers.isEmpty && settings.string(forKey: "lastTargetKind") != "android" {
-                    autoConnectPeersIfDiscovered(peers)
-                    if enabled { return }
-                }
                 autoProbeInFlight = true
                 ADBTransport.devices { [weak self] result in
                     guard let self else { return }
                     self.autoProbeInFlight = false
                     if case .success(let list) = result { self.autoConnectIfDiscovered(list) }
-                    if !self.enabled { self.autoConnectPeersIfDiscovered(NetworkTransport.currentPeers()) }
                 }
             }
             return

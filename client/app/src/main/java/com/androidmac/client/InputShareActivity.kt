@@ -1,6 +1,7 @@
 package com.androidmac.client
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -17,6 +18,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.androidmac.client.control.ControlClient
+import com.androidmac.client.inputshare.InputShareService
 import com.androidmac.client.security.Identity
 import com.androidmac.client.security.Pairing
 import com.androidmac.client.security.TrustedMacs
@@ -32,6 +34,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import rikka.shizuku.Shizuku
 import kotlin.coroutines.resume
 
 /**
@@ -64,6 +67,18 @@ class InputShareActivity : AppCompatActivity() {
     private var macTrusted = false
     private var pairedNow = false
     private var actionInFlight = false
+    private var directEndpoint: InputShareService.DirectEndpoint? = null
+
+    private val shizukuBinderListener = Shizuku.OnBinderReceivedListener {
+        runOnUiThread { render() }
+    }
+
+    private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { reqCode, grantResult ->
+        if (reqCode == 2041 && grantResult == PackageManager.PERMISSION_GRANTED) {
+            InputShareService.start(this)
+            connect("start")
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -136,6 +151,9 @@ class InputShareActivity : AppCompatActivity() {
             })
         })
         render()
+        Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
+        Shizuku.addRequestPermissionResultListener(shizukuPermListener)
+        InputShareService.onStateChanged = { runOnUiThread { render() } }
     }
 
     override fun onStart() {
@@ -153,9 +171,24 @@ class InputShareActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        Shizuku.removeBinderReceivedListener(shizukuBinderListener)
+        Shizuku.removeRequestPermissionResultListener(shizukuPermListener)
+        InputShareService.onStateChanged = null
         pairDialog?.dismiss()
         closeConnection(sendBye = false)
         super.onDestroy()
+    }
+
+    private suspend fun ensureDirectServiceReady(): InputShareService.DirectEndpoint? {
+        if (!InputShareService.hasShizukuPermission()) return null
+        InputShareService.start(this)
+        repeat(50) {
+            if (InputShareService.isRunning && InputShareService.listenPort > 0 && InputShareService.workerReady) {
+                return InputShareService.issueEndpoint()
+            }
+            delay(60)
+        }
+        return InputShareService.issueEndpoint()
     }
 
     private fun connect(initialAction: String) {
@@ -179,6 +212,13 @@ class InputShareActivity : AppCompatActivity() {
             try {
                 withContext(Dispatchers.IO) { client.connect(host, port) }
                 macTrusted = trusted.contains(client.macFingerprint)
+                // Only issue & attach a short-lived direct TLS token for an already-trusted Mac.
+                // Unpaired Macs receive it strictly after both sides approve pairing ("paired").
+                directEndpoint = if (macTrusted && initialAction == "start") {
+                    ensureDirectServiceReady()
+                } else {
+                    null
+                }
                 applyState(
                     "connecting",
                     if (macTrusted) "맥과 연결 중…" else "페어링 중 · 맥과 태블릿의 코드를 확인해 주세요"
@@ -189,7 +229,7 @@ class InputShareActivity : AppCompatActivity() {
                     } catch (_: Exception) {
                     }
                 }
-                sendControl(helloJson(tabNonce, !macTrusted, initialAction))
+                sendControl(helloJson(tabNonce, !macTrusted, initialAction, includeDirect = macTrusted))
                 launch {
                     while (true) {
                         delay(2000)
@@ -222,10 +262,15 @@ class InputShareActivity : AppCompatActivity() {
         }
     }
 
-    private fun helloJson(tabNonce: ByteArray, pairRequest: Boolean, action: String): JSONObject {
+    private fun directJson(ep: InputShareService.DirectEndpoint): JSONObject = JSONObject()
+        .put("port", ep.port)
+        .put("fingerprint", ep.fingerprint)
+        .put("token", ep.token)
+
+    private fun helloJson(tabNonce: ByteArray, pairRequest: Boolean, action: String, includeDirect: Boolean = false): JSONObject {
         val dm = resources.displayMetrics
         val commit = android.util.Base64.encodeToString(Pairing.commit(tabNonce), android.util.Base64.NO_WRAP)
-        return JSONObject()
+        val obj = JSONObject()
             .put("type", "hello")
             .put("proto", 2)
             .put("device", Build.MODEL)
@@ -239,6 +284,12 @@ class InputShareActivity : AppCompatActivity() {
             .put("decoders", JSONArray())
             .put("videoPort", 0)
             .put("input", JSONObject().put("stylus", false).put("pressure", false).put("tilt", false).put("hover", false).put("buttons", 0))
+        if (includeDirect && action == "start") {
+            directEndpoint?.let { ep ->
+                obj.put("inputShareDirect", directJson(ep))
+            }
+        }
+        return obj
     }
 
     private suspend fun handleMessage(client: ControlClient, m: JSONObject, tabNonce: ByteArray) {
@@ -263,6 +314,19 @@ class InputShareActivity : AppCompatActivity() {
             "paired" -> {
                 trusted.add(client.macFingerprint, macName)
                 pairedNow = true
+                // Now that both sides approved pairing, issue a fresh short-lived direct TLS token.
+                lifecycleScope.launch {
+                    val ep = ensureDirectServiceReady()
+                    if (ep != null) {
+                        directEndpoint = ep
+                        sendControl(
+                            JSONObject()
+                                .put("type", "inputShareCommand")
+                                .put("command", "start")
+                                .put("inputShareDirect", directJson(ep))
+                        )
+                    }
+                }
             }
             "inputShare" -> {
                 check(macTrusted || pairedNow) { "페어링되지 않은 맥입니다" }
@@ -306,6 +370,8 @@ class InputShareActivity : AppCompatActivity() {
     private fun stopInputShareAndRun(thenSwitchToDisplay: Boolean) {
         if (actionInFlight) return
         actionInFlight = true
+        InputShareService.stop(this)
+        directEndpoint = null
         val ack = CompletableDeferred<Unit>()
         stopAck = ack
         applyState("connecting", "인풋 쉐어를 중지하는 중…")
@@ -373,19 +439,41 @@ class InputShareActivity : AppCompatActivity() {
             else -> "연결 문제"
         }
 
+        val needsShizukuPerm = InputShareService.isShizukuAvailable() && !InputShareService.hasShizukuPermission()
         val statusSummary = buildString {
             if (currentStatus.isNotEmpty()) append(currentStatus)
             if (currentDeviceLabel.isNotEmpty()) {
                 if (isNotEmpty()) append("\n")
                 append("연결 기기: ").append(currentDeviceLabel)
             }
+            if (isNotEmpty()) append("\n")
+            when {
+                InputShareService.isRunning && InputShareService.workerReady -> append("전송 경로: 직접 TLS (Shizuku)")
+                needsShizukuPerm -> append("전송 경로: Shizuku 권한 미허용 (허용 시 직접 TLS 전환)")
+                InputShareService.isRunning -> append("전송 경로: 직접 TLS 준비 중…")
+                else -> append("전송 경로: ADB 폴백")
+            }
         }
         stateDetail.text = statusSummary.ifEmpty { "상태를 확인하는 중입니다." }
 
         guideText.text = when (currentState) {
-            "ready" -> "이제 홈 화면으로 나가거나 다른 앱을 열어도 맥의 키보드·마우스·트랙패드로 조작할 수 있습니다.\n맥 화면 가장자리에서 커서를 넘겨 주세요."
+            "ready" -> {
+                if (InputShareService.isRunning && InputShareService.workerReady) {
+                    "직접 TLS (Shizuku)로 연결되어 있습니다. 홈 화면으로 나가거나 다른 앱을 열어도 맥의 키보드·마우스·트랙패드로 조작할 수 있습니다.\n장시간 사용 시 설정 → 애플리케이션 → MacTab → 배터리를 '제한 없음'으로 두면 안정적입니다."
+                } else if (needsShizukuPerm) {
+                    "현재 ADB 폴백으로 연결되어 있습니다. 아래 [Shizuku 권한 허용]을 누르면 무선 ADB 없이 더 빠른 직접 TLS로 전환됩니다."
+                } else {
+                    "이제 홈 화면으로 나가거나 다른 앱을 열어도 맥의 키보드·마우스·트랙패드로 조작할 수 있습니다.\n맥 화면 가장자리에서 커서를 넘겨 주세요."
+                }
+            }
             "connecting", "starting" -> "맥에서 인풋 쉐어 보조 모듈을 실행하고 갤럭시 탭과 연결하고 있습니다."
-            "need_adb" -> "인풋 쉐어는 Android 전체 화면에 입력을 전달하기 위해 USB 또는 무선 디버깅 연결이 필요합니다.\n\n1. 설정 → 개발자 옵션 → 무선 디버깅 켜기 (또는 USB 케이블 연결)\n2. 아래 [다시 연결]을 누르기"
+            "need_adb" -> {
+                if (needsShizukuPerm) {
+                    "Shizuku가 실행 중입니다. 아래 [Shizuku 권한 허용]을 누르면 무선 ADB 없이 직접 TLS로 연결할 수 있습니다.\n(또는 USB/무선 디버깅 ADB 폴백을 사용할 수 있습니다.)"
+                } else {
+                    "직접 TLS(Shizuku)를 사용할 수 없어 ADB 폴백 연결이 필요합니다.\n\n1. Shizuku 실행 후 권한 허용 (권장), 또는\n2. 설정 → 개발자 옵션 → 무선 디버깅 켜기 / USB 케이블 연결 후 [다시 연결]"
+                }
+            }
             "need_permission" -> "맥의 시스템 설정 → 개인정보 보호 및 보안 → 손쉬운 사용에서 'MacTab 입력 공유'를 허용한 뒤 [상태 다시 확인]을 눌러 주세요."
             "stopped" -> "인풋 쉐어가 중지되어 있습니다. 다시 시작하거나 모니터 연결로 전환할 수 있습니다."
             else -> "맥에서 MacTab이 실행 중인지 확인한 뒤 다시 연결해 보세요."
@@ -400,26 +488,54 @@ class InputShareActivity : AppCompatActivity() {
 
         when (currentState) {
             "ready" -> {
-                addAction("모니터로 전환") { stopInputShareAndRun(thenSwitchToDisplay = true) }
-                addAction("인풋 쉐어 중지", color = Palette.RED) { stopInputShareAndRun(thenSwitchToDisplay = false) }
-                addAction("홈으로 나가기", filled = true) { moveTaskToBack(true) }
+                if (needsShizukuPerm) {
+                    addAction("Shizuku 권한 허용", filled = true) {
+                        runCatching { Shizuku.requestPermission(2041) }
+                    }
+                    addAction("인풋 쉐어 중지", color = Palette.RED) { stopInputShareAndRun(thenSwitchToDisplay = false) }
+                    addAction("홈으로 나가기") { moveTaskToBack(true) }
+                } else {
+                    addAction("모니터로 전환") { stopInputShareAndRun(thenSwitchToDisplay = true) }
+                    addAction("인풋 쉐어 중지", color = Palette.RED) { stopInputShareAndRun(thenSwitchToDisplay = false) }
+                    addAction("홈으로 나가기", filled = true) { moveTaskToBack(true) }
+                }
             }
             "need_adb" -> {
                 addAction("모니터로 전환") { stopInputShareAndRun(thenSwitchToDisplay = true) }
-                addAction("개발자 설정 열기") { openDeveloperSettings() }
-                addAction("다시 연결", filled = true) { connect("start") }
+                if (needsShizukuPerm) {
+                    addAction("Shizuku 권한 허용", filled = true) {
+                        runCatching { Shizuku.requestPermission(2041) }
+                    }
+                } else {
+                    addAction("개발자 설정 열기") { openDeveloperSettings() }
+                    addAction("다시 연결", filled = true) { connect("start") }
+                }
             }
             "need_permission" -> {
                 addAction("모니터로 전환") { stopInputShareAndRun(thenSwitchToDisplay = true) }
+                if (needsShizukuPerm) {
+                    addAction("Shizuku 권한 허용") { runCatching { Shizuku.requestPermission(2041) } }
+                }
                 addAction("상태 다시 확인", filled = true) { connect("start") }
             }
             "connecting", "starting" -> {
+                if (needsShizukuPerm) {
+                    addAction("Shizuku 권한 허용", filled = true) {
+                        runCatching { Shizuku.requestPermission(2041) }
+                    }
+                }
                 addAction("취소") { stopInputShareAndRun(thenSwitchToDisplay = false) }
             }
             else -> {
-                addAction("모니터로 전환") { stopInputShareAndRun(thenSwitchToDisplay = true) }
+                if (needsShizukuPerm) {
+                    addAction("Shizuku 권한 허용", filled = true) {
+                        runCatching { Shizuku.requestPermission(2041) }
+                    }
+                } else {
+                    addAction("모니터로 전환") { stopInputShareAndRun(thenSwitchToDisplay = true) }
+                }
                 addAction("돌아가기") { finish() }
-                addAction("다시 연결", filled = true) { connect("start") }
+                addAction("다시 연결", filled = !needsShizukuPerm) { connect("start") }
             }
         }
     }

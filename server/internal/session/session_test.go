@@ -555,3 +555,33 @@ func TestInputShareControlFlow(t *testing.T) {
 		t.Fatalf("commands %v", cmds)
 	}
 }
+
+func TestInputShareDirectHandoff(t *testing.T) {
+	var seen []string
+	var mu sync.Mutex
+	r := newRig(t, func(s *Server) {
+		s.OnInputShare = func(_ context.Context, h Hello, _ net.Addr, cmd string) InputShareReply {
+			mu.Lock()
+			if h.InputShareDirect != nil {
+				seen = append(seen, cmd+":"+h.InputShareDirect.Token)
+			} else {
+				seen = append(seen, cmd+":none")
+			}
+			mu.Unlock()
+			return InputShareReply{State: "ready", Status: "준비됨", DeviceLabel: "SM-X910"}
+		}
+	})
+
+	// Initial hello without direct token (e.g., before pairing), followed by post-pair inputShareCommand carrying short-lived token.
+	tb := r.dial(`{"type":"hello","proto":2,"device":"SM-X910","mode":"inputshare"}`)
+	tb.expectType("inputShare")
+	tb.sendLine(`{"type":"inputShareCommand","command":"start","inputShareDirect":{"port":19444,"fingerprint":"abcd","token":"tok123"}}`)
+	tb.expectType("inputShare")
+	tb.sendLine(`{"type":"bye","reason":"done"}`)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !reflect.DeepEqual(seen, []string{"start:none", "start:tok123"}) {
+		t.Fatalf("unexpected direct handoff sequence: %v", seen)
+	}
+}

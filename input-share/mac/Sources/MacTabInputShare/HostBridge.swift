@@ -58,7 +58,7 @@ final class HostBridge {
             hasPermission: controller.hasPermission,
             hasTrackpadPermission: controller.hasTrackpadPermission,
             deviceCount: controller.lastDiscoveredCount,
-            deviceLabel: controller.selectedDevice?.label,
+            deviceLabel: controller.selectedDirectTablet?.label ?? controller.selectedDevice?.label,
             state: "stopped",
             status: status,
             updatedAt: Date().timeIntervalSince1970
@@ -78,6 +78,7 @@ final class HostBridge {
             let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
             let background = query.first(where: { $0.name == "background" })?.value == "1"
             let device = query.first(where: { $0.name == "device" })?.value
+            let direct = query.first(where: { $0.name == "direct" })?.value == "1"
             switch action.lowercased() {
             case "start":
                 if background && controller.hasPermission {
@@ -85,7 +86,7 @@ final class HostBridge {
                 } else {
                     showWindow()
                 }
-                controller.connectPreferred(preferredModel: device)
+                controller.connectPreferred(preferredModel: device, preferDirectHandoff: direct)
                 refreshDevices()
             case "show":
                 showWindow()
@@ -129,7 +130,7 @@ final class HostBridge {
             hasPermission: controller.hasPermission,
             hasTrackpadPermission: controller.hasTrackpadPermission,
             deviceCount: controller.lastDiscoveredCount,
-            deviceLabel: controller.selectedDevice?.label,
+            deviceLabel: controller.selectedDirectTablet?.label ?? controller.selectedDevice?.label,
             state: state,
             status: controller.status,
             updatedAt: Date().timeIntervalSince1970

@@ -133,10 +133,12 @@ final class ShareWindow: NSWindowController {
     private var discoveredPeers: [NetworkPeer] = []
     private var manualPeers: [NetworkPeer] = []
     private enum DeviceEntry {
+        case androidDirect(DirectTabletTarget)
         case android(TabletDevice)
         case windows(NetworkPeer)
         var label: String {
             switch self {
+            case .androidDirect(let t): return t.label
             case .android(let d): return d.label
             case .windows(let p): return p.label
             }
@@ -204,10 +206,14 @@ final class ShareWindow: NSWindowController {
         devices.setAccessibilityLabel("연결할 갤럭시탭")
         if DesktopBuild.standalone {devices.setAccessibilityLabel("연결할 Windows PC")}
         let refresh = NSButton(title:"새로고침",target:self,action:#selector(refreshDevices))
+        let pairADB = NSButton(title:"무선 ADB 페어링",target:self,action:#selector(openWirelessADBPairing))
         let manualIP = NSButton(title:"PC IP 연결",target:self,action:#selector(addManualIP))
         connectionButton.target = self; connectionButton.action = #selector(toggleConnection); connectionButton.bezelStyle = .rounded
-        let devicesRow = row(devices,refresh,manualIP,connectionButton); root.addArrangedSubview(devicesRow)
-        devices.widthAnchor.constraint(greaterThanOrEqualToConstant:380).isActive = true
+        let devicesRow = DesktopBuild.standalone
+            ? row(devices,refresh,manualIP,connectionButton)
+            : row(devices,refresh,pairADB,manualIP,connectionButton)
+        root.addArrangedSubview(devicesRow)
+        devices.widthAnchor.constraint(greaterThanOrEqualToConstant:320).isActive = true
         statusLabel.font = .systemFont(ofSize:13,weight:.medium); root.addArrangedSubview(statusLabel)
         if DesktopBuild.standalone {
             let label = NSTextField(labelWithString: "화면 사용 방식")
@@ -344,9 +350,13 @@ final class ShareWindow: NSWindowController {
             allPeers.append(current)
         }
         if DesktopBuild.standalone { allPeers = NetworkPeer.desktopPeers(allPeers) }
-        entries = discovered.map { .android($0) } + allPeers.map { .windows($0) }
+        var directEntries: [DeviceEntry] = []
+        if let activeDirect = controller.selectedDirectTablet {
+            directEntries.append(.androidDirect(activeDirect))
+        }
+        entries = directEntries + discovered.map { .android($0) } + allPeers.map { .windows($0) }
         devices.removeAllItems()
-        devices.addItems(withTitles: entries.isEmpty ? [DesktopBuild.standalone ? "Windows PC 탐색 중 · 에이전트 실행 확인" : "기기 탐색 중 · 갤탭 디버깅 또는 Windows PC 실행 확인"] : entries.map(\.label))
+        devices.addItems(withTitles: entries.isEmpty ? [DesktopBuild.standalone ? "Windows PC 탐색 중 · 에이전트 실행 확인" : "기기 탐색 중 · 갤탭 MacTab(Shizuku) 또는 무선 디버깅 확인"] : entries.map(\.label))
 
         var selectedIdx: Int?
         if let peer = controller.selectedPeer {
@@ -360,11 +370,15 @@ final class ShareWindow: NSWindowController {
                     return false
                 }
             }
+        } else if let direct = controller.selectedDirectTablet {
+            selectedIdx = entries.firstIndex { if case .androidDirect(let t) = $0 { return t.id == direct.id }; return false }
         } else if let dev = controller.selectedDevice {
             selectedIdx = entries.firstIndex { if case .android(let d) = $0 { return d.serial == dev.serial }; return false }
         }
         if selectedIdx == nil && controller.selectedPeer == nil && !entries.isEmpty {
-            selectedIdx = entries.firstIndex { if case .android(let d) = $0 { return d.model.hasPrefix("SM_X") }; return false } ?? 0
+            selectedIdx = entries.firstIndex { if case .androidDirect = $0 { return true }; return false }
+                ?? entries.firstIndex { if case .android(let d) = $0 { return d.model.hasPrefix("SM_X") }; return false }
+                ?? 0
         }
         if let idx = selectedIdx, entries.indices.contains(idx) {
             devices.selectItem(at: idx)
@@ -375,11 +389,17 @@ final class ShareWindow: NSWindowController {
     }
     private func applySelectedEntry(_ entry: DeviceEntry) {
         switch entry {
+        case .androidDirect(let t):
+            controller.selectedPeer = nil
+            controller.selectedDevice = nil
+            controller.selectedDirectTablet = t
         case .android(let d):
             controller.selectedPeer = nil
+            controller.selectedDirectTablet = nil
             controller.selectedDevice = d
         case .windows(let p):
             controller.selectedDevice = nil
+            controller.selectedDirectTablet = nil
             controller.selectedPeer = p
         }
     }
@@ -395,6 +415,59 @@ final class ShareWindow: NSWindowController {
     @objc private func changeDesktopOptions() {
         controller.configureDesktopOptions(switchInput: automaticInput.state == .on, followInput: followInput.state == .on)
     }
+    @objc private func openWirelessADBPairing() {
+        let alert = NSAlert()
+        alert.messageText = "무선 ADB 페어링 (폴백 연결)"
+        alert.informativeText = "갤탭의 ‘설정 → 개발자 옵션 → 무선 디버깅 → 페어링 코드로 기기 페어링’ 화면을 연 뒤 IP:포트와 6자리 코드를 입력하세요."
+        alert.addButton(withTitle: "페어링")
+        alert.addButton(withTitle: "취소")
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 82))
+        let endpointField = NSTextField(frame: NSRect(x: 0, y: 54, width: 320, height: 24))
+        endpointField.placeholderString = "IP:포트 (예: 192.168.0.10:37123 · 자동 탐색 중…)"
+        let codeField = NSTextField(frame: NSRect(x: 0, y: 24, width: 320, height: 24))
+        codeField.placeholderString = "6자리 페어링 코드"
+        let hint = NSTextField(labelWithString: "Bonjour로 페어링 포트를 자동 탐색하고 있습니다…")
+        hint.font = .systemFont(ofSize: 11)
+        hint.textColor = .secondaryLabelColor
+        hint.frame = NSRect(x: 0, y: 0, width: 320, height: 18)
+        container.addSubview(endpointField)
+        container.addSubview(codeField)
+        container.addSubview(hint)
+        alert.accessoryView = container
+
+        ADBTransport.discoverPairingServices { services in
+            if let first = services.first {
+                if endpointField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    endpointField.stringValue = first.endpoint
+                }
+                hint.stringValue = "자동 탐색됨: \(first.endpoint) (\(first.instance))"
+            } else {
+                hint.stringValue = "자동 탐색 안 됨 · 갤탭 화면의 IP:포트를 직접 입력하세요"
+            }
+        }
+
+        alert.window.initialFirstResponder = codeField
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let endpoint = endpointField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = codeField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        statusLabel.stringValue = "무선 ADB 페어링 중…"
+        ADBTransport.pairWireless(endpoint: endpoint, code: code) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success:
+                self.statusLabel.stringValue = "무선 ADB 페어링 완료 · 갤탭을 다시 찾는 중"
+                self.refreshDevices()
+            case .failure(let err):
+                let errAlert = NSAlert()
+                errAlert.messageText = "무선 ADB 페어링 실패"
+                errAlert.informativeText = err.localizedDescription
+                errAlert.runModal()
+                self.statusLabel.stringValue = err.localizedDescription
+            }
+        }
+    }
+
     @objc private func addManualIP() {
         let alert = NSAlert()
         alert.messageText = "Windows PC IP 연결"

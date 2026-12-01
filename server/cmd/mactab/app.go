@@ -146,11 +146,11 @@ func (a *app) approve(h session.Hello, remote net.Addr, code string) bool {
 		"태블릿 화면에 같은 코드가 보이면 승인하세요. 한 번 페어링한 태블릿은 다음부터 묻지 않고 연결합니다.\n\n%s", host), code, 60)
 }
 
-func (a *app) inputShare(ctx context.Context, h session.Hello, _ net.Addr, command string) session.InputShareReply {
+func (a *app) inputShare(ctx context.Context, h session.Hello, remote net.Addr, command string) session.InputShareReply {
 	if a.inShare == nil {
 		return session.InputShareReply{State: "unavailable", Status: "입력 공유를 사용할 수 없습니다"}
 	}
-	return a.inShare.handleRemote(ctx, h, command)
+	return a.inShare.handleRemote(ctx, h, remote, command)
 }
 
 func (a *app) session(device string, started bool) {

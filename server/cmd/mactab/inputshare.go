@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -17,6 +18,15 @@ import (
 	"github.com/luke/android-mac/server/internal/adb"
 	"github.com/luke/android-mac/server/internal/session"
 )
+
+type directTabletHandoff struct {
+	Host        string  `json:"host"`
+	Port        int     `json:"port"`
+	Fingerprint string  `json:"fingerprint"`
+	Token       string  `json:"token"`
+	Model       string  `json:"model"`
+	UpdatedAt   float64 `json:"updatedAt"`
+}
 
 type inputShareStatus struct {
 	PID                   int     `json:"pid"`
@@ -51,6 +61,25 @@ func newInputShareManager(dir string, onChange func()) *inputShareManager {
 
 func (m *inputShareManager) statusPath() string {
 	return filepath.Join(m.dir, "input-share-status.json")
+}
+
+func (m *inputShareManager) directHandoffPath() string {
+	return filepath.Join(m.dir, "input-share-direct.json")
+}
+
+func (m *inputShareManager) writeDirectHandoff(h directTabletHandoff) error {
+	if err := os.MkdirAll(m.dir, 0o700); err != nil {
+		return err
+	}
+	b, err := json.Marshal(h)
+	if err != nil {
+		return err
+	}
+	tmp := m.directHandoffPath() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, m.directHandoffPath())
 }
 
 func (m *inputShareManager) findApp() string {
@@ -129,7 +158,7 @@ func (m *inputShareManager) openURL(background bool, action string, query url.Va
 	return nil
 }
 
-func (m *inputShareManager) start(background bool, device string) error {
+func (m *inputShareManager) startWithDirect(background bool, device string, direct bool) error {
 	q := url.Values{}
 	if background {
 		q.Set("background", "1")
@@ -137,11 +166,18 @@ func (m *inputShareManager) start(background bool, device string) error {
 	if device != "" {
 		q.Set("device", device)
 	}
+	if direct {
+		q.Set("direct", "1")
+	}
 	if err := m.openURL(background, "start", q); err != nil {
 		return err
 	}
 	m.ensureWatching()
 	return nil
+}
+
+func (m *inputShareManager) start(background bool, device string) error {
+	return m.startWithDirect(background, device, false)
 }
 
 func (m *inputShareManager) show() error {
@@ -232,9 +268,10 @@ func (m *inputShareManager) toReply(st inputShareStatus) session.InputShareReply
 	}
 }
 
-func (m *inputShareManager) handleRemote(ctx context.Context, h session.Hello, command string) session.InputShareReply {
+func (m *inputShareManager) handleRemote(ctx context.Context, h session.Hello, remote net.Addr, command string) session.InputShareReply {
 	switch command {
 	case "stop":
+		_ = os.Remove(m.directHandoffPath())
 		m.stop()
 		if m.onChange != nil {
 			m.onChange()
@@ -250,15 +287,33 @@ func (m *inputShareManager) handleRemote(ctx context.Context, h session.Hello, c
 				Message: "MacTab 앱을 다시 빌드하거나 MacTab Input Share.app 위치를 확인하세요.",
 			}
 		}
+		hasDirect := false
+		if h.InputShareDirect != nil && h.InputShareDirect.Port > 0 && h.InputShareDirect.Token != "" && remote != nil {
+			host, _, err := net.SplitHostPort(remote.String())
+			if err == nil && host != "" {
+				if err := m.writeDirectHandoff(directTabletHandoff{
+					Host:        host,
+					Port:        h.InputShareDirect.Port,
+					Fingerprint: h.InputShareDirect.Fingerprint,
+					Token:       h.InputShareDirect.Token,
+					Model:       h.Device,
+					UpdatedAt:   float64(time.Now().UnixNano()) / 1e9,
+				}); err != nil {
+					log.Printf("inputshare: write direct handoff failed: %v", err)
+				} else {
+					hasDirect = true
+				}
+			}
+		}
 		cur := m.readStatus()
-		if cur.alive() && cur.Enabled && cur.Ready {
+		if cur.alive() && cur.Enabled && cur.Ready && !hasDirect {
 			return m.toReply(cur)
 		}
 		since := float64(time.Now().UnixNano()) / 1e9
 		if cur.UpdatedAt > since {
 			since = cur.UpdatedAt
 		}
-		if err := m.start(true, h.Device); err != nil {
+		if err := m.startWithDirect(true, h.Device, hasDirect); err != nil {
 			return session.InputShareReply{State: "error", Status: err.Error(), Message: err.Error()}
 		}
 		deadline := time.Now().Add(8 * time.Second)

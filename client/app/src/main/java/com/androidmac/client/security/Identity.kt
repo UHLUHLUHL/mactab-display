@@ -10,6 +10,7 @@ import java.security.PrivateKey
 import java.security.cert.X509Certificate
 import java.security.spec.ECGenParameterSpec
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509ExtendedKeyManager
 import javax.net.ssl.X509TrustManager
@@ -65,6 +66,25 @@ object Identity {
         return (ctx.socketFactory.createSocket(plain, host, port, true) as SSLSocket).apply {
             enabledProtocols = arrayOf("TLSv1.3")
             startHandshake()
+        }
+    }
+
+    /** TLS 1.3 server socket using the same tablet identity certificate (pinned by fingerprint on Mac). */
+    fun createServerSocket(port: Int): SSLServerSocket {
+        val (key, cert) = entry()
+        val km = object : X509ExtendedKeyManager() {
+            override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?) = null
+            override fun chooseClientAlias(keyType: Array<out String>?, issuers: Array<out Principal>?, socket: Socket?) = null
+            override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?) = arrayOf(ALIAS)
+            override fun chooseServerAlias(keyType: String?, issuers: Array<out Principal>?, socket: Socket?) = ALIAS
+            override fun getCertificateChain(alias: String?) = arrayOf(cert)
+            override fun getPrivateKey(alias: String?) = key
+            override fun chooseEngineServerAlias(keyType: String?, issuers: Array<out Principal>?, engine: javax.net.ssl.SSLEngine?) = ALIAS
+        }
+        val ctx = SSLContext.getInstance("TLSv1.3").apply { init(arrayOf(km), null, null) }
+        return (ctx.serverSocketFactory.createServerSocket(port) as SSLServerSocket).apply {
+            reuseAddress = true
+            enabledProtocols = arrayOf("TLSv1.3")
         }
     }
 }
