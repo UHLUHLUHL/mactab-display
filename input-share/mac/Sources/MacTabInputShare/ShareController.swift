@@ -1484,7 +1484,8 @@ final class ShareController {
             if sx != 0 || sy != 0 { sendInput(["type":"scroll","x":sx,"y":sy]) }
         case .keyDown,.keyUp:
             let key = UInt16(e.getIntegerValueField(.keyboardEventKeycode))
-            guard let usage = KeyMap.usage[key] else { return }
+            // Map macOS F18 (kVK_F18=79, commonly bound via Karabiner for Korean/English toggle) to USB HID LANG1 (0x90).
+            guard let usage: UInt8 = (key == 79 ? 0x90 : KeyMap.usage[key]) else { return }
             keyboard.modifiers = modifiers(e.flags,tab:key == 48)
             keyboard.key(usage,down:type == .keyDown)
             sendKeyboard(repeatUsage: selectedPeer != nil && type == .keyDown && e.getIntegerValueField(.keyboardEventAutorepeat) != 0 ? Int(usage) : 0)
