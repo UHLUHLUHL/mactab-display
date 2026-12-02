@@ -35,7 +35,7 @@ import javax.net.ssl.SSLSocket;
  */
 public final class InputWorkerService extends IInputWorker.Stub {
     private static final String TAG = "MacTabInputWorker";
-    public static final int WORKER_VERSION = 9;
+    public static final int WORKER_VERSION = 12;
     private static final int PROTOCOL = 1;
     private static final long LEASE_NS = 1_500_000_000L;
     private static final long PEEK_TIMEOUT_NS = 180_000_000L;
@@ -136,6 +136,8 @@ public final class InputWorkerService extends IInputWorker.Stub {
     private boolean lastSentActive;
     private boolean lastSentLocked;
     private float lastSentX = Float.NaN, lastSentY = Float.NaN;
+    /** Tablet edge facing the Mac (where the cursor entered); drives the approach bead. */
+    private String overlayEdge;
     private long lastSentEpoch = -1, lastSentSeq = -1;
     private int lastSentW = -1, lastSentH = -1, lastSentRot = -1;
 
@@ -317,6 +319,7 @@ public final class InputWorkerService extends IInputWorker.Stub {
             heardNs = System.nanoTime();
             lastInputNs = heardNs;
             Log.i(TAG, "enterSession epoch=" + epoch + " pos=(" + x + "," + y + ") edge=" + edge);
+            overlayEdge = edge != null && !edge.isEmpty() ? edge : null;
             if (overlay != null && edge != null && !edge.isEmpty()) {
                 if (overlayTimeout != null) overlayTimeout.cancel(false);
                 overlayGeneration++;
@@ -1061,6 +1064,7 @@ public final class InputWorkerService extends IInputWorker.Stub {
                     if (active) {
                         boolean emerging = overlay != null && overlay.isEmerging();
                         if (emerging) overlay.updateCursor(p.x, p.y);
+                        else if (overlay != null && overlayEdge != null) overlay.hover(overlayEdge, p.x, p.y, d[0], d[1]);
                         boolean posChanged = p.x != lastSentX || p.y != lastSentY;
                         boolean metaChanged = locked != lastSentLocked || !lastSentActive || epoch != lastSentEpoch || lastSeq != lastSentSeq
                                 || d[0] != lastSentW || d[1] != lastSentH || d[2] != lastSentRot;

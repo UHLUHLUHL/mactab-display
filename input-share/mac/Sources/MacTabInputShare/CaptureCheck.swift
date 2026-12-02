@@ -37,39 +37,37 @@ final class CaptureCheck: NSObject, NSApplicationDelegate {
 }
 
 /// A short, non-interactive visual check; never captures input or connects Android.
+/// Bottom edge of the main display: approach -> push -> send, receive, then approach and leave.
 final class TransitionPreview: NSObject, NSApplicationDelegate {
     private let transition = EdgeTransition()
+    private var timer: Timer?
     func applicationDidFinishLaunching(_ notification:Notification) {
         let r = CGDisplayBounds(CGMainDisplayID())
         let screen = MacScreen(id:CGMainDisplayID(),bounds:Rect(r.minX,r.minY,r.width,r.height),name:"Preview")
-        let bottomCenter = Point(r.midX, r.maxY - 1)
-
-        // 1. Fast commit on the bottom edge (sending immediately followed by sent)
-        transition.sending(screen: screen, edge: .bottom, point: bottomCenter, progress: 1.0, direction: Point(2, 16))
-        transition.sent()
-
-        // 2. Slow diagonal push followed by sent
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [self] in
-            transition.sending(screen: screen, edge: .bottom, point: Point(r.midX + 30, r.maxY - 1), progress: 0.35, direction: Point(8, 10))
+        let bottom = r.maxY - 1
+        let start = CACurrentMediaTime()
+        var sent = false, returned = false
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 120, repeats: true) { [self] _ in
+            let t = CACurrentMediaTime() - start
+            func ease(_ a: Double, _ b: Double) -> Double { let x = max(0, min(1, (t - a) / (b - a))); return x * x * (3 - 2 * x) }
+            switch t {
+            case ..<0.9:   // 1. glide into the recognition zone and settle at the edge
+                transition.hover(screen: screen, edge: .bottom, point: Point(r.midX, bottom - 14 + 14 * ease(0.1, 0.8)))
+            case ..<1.3:   // 2. push on
+                transition.sending(screen: screen, edge: .bottom, point: Point(r.midX, bottom), progress: ease(0.9, 1.25), direction: Point(0, 6))
+            case ..<2.2:   // 3. crossed
+                if !sent { sent = true; transition.sent() }
+            case ..<4.4:   // 4. come back through the edge, rest close to it, then pull away
+                let p = Point(r.midX + 160 + 60 * ease(3.0, 3.3), bottom - 20 * ease(2.3, 2.6) - 140 * ease(3.9, 4.3))
+                if !returned { returned = true; transition.returned(screen: screen, edge: .bottom, point: p, direction: Point(0, -10)) }
+                else { transition.updateReceive(screen: screen, point: p, direction: Point(0, -10)) }
+            case ..<5.6:   // 5. touch the zone, then leave without crossing
+                let y = t < 5.1 ? bottom - 12 + 10 * ease(4.4, 4.8) : bottom - 2 - 20 * ease(5.1, 5.3)
+                let p = Point(r.midX - 200, y)
+                if bottom - y <= EdgeTransition.zone { transition.hover(screen: screen, edge: .bottom, point: p) } else { transition.endHover() }
+            default:
+                exit(0)
+            }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) { [self] in
-            transition.sending(screen: screen, edge: .bottom, point: Point(r.midX + 38, r.maxY - 1), progress: 0.72, direction: Point(8, 10))
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.50) { [self] in
-            transition.sending(screen: screen, edge: .bottom, point: Point(r.midX + 46, r.maxY - 1), progress: 1.0, direction: Point(8, 10))
-            transition.sent()
-        }
-
-        // 3. Receive emerge on the bottom edge for side-by-side comparison
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { [self] in
-            transition.returned(screen: screen, edge: .bottom, point: bottomCenter, direction: Point(-4, -14))
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.90) { [self] in
-            transition.updateReceive(screen: screen, point: Point(r.midX - 10, r.maxY - 48), direction: Point(-4, -14))
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.08) { [self] in
-            transition.updateReceive(screen: screen, point: Point(r.midX - 24, r.maxY - 150), direction: Point(-4, -14))
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.45) { exit(0) }
     }
 }

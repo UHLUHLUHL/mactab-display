@@ -2,61 +2,77 @@ import AppKit
 import QuartzCore
 import InputShareCore
 
-/// Smooth 120Hz edge visual feedback with unified "Luminous Portal Seam & Fluid Spill" language:
-/// - Sender (cursor leaving Mac): luminous portal aperture + outward double-chevron + zip-close.
-/// - Receiver (cursor arriving onto Mac): wide soft luminous wave arch + inward double-chevron.
-/// Both directions render purely with lightweight CALayers (zero behind-window NSVisualEffectView blur cost).
+/// Liquid-glass edge handoff feedback.
+/// - Approach: inside `zone` of the edge a small bead condenses at the cursor, already sitting in a
+///   low glass lens on the edge; pushing drains it into the edge (nothing rises into the screen).
+/// - Send: the bead is pulled through the edge and a ripple runs out along it.
+/// - Receive: the lens swells, a bead breaks out with the cursor, pinches off and dissolves.
+/// The shape is a signed distance field (height-field lens + ellipse bead, smooth-unioned) used as
+/// the mask of a system glass view, with a Glisse-style rim light drawn on top.
 final class EdgeTransition {
+    /// Distance from the edge (pt) where the cursor is first recognised (~15% of a 53pt Dock).
+    static let zone = 8.0
+    fileprivate static let extent = 96.0
+
     private var panel: NSPanel?
     private let surface = EdgeSurface(frame: .zero)
-    private var activeEdge: Edge = .right
+    private var activeEdge: Edge = .bottom
     private var activeScreen: MacScreen?
     private var cachedPrimaryHeight = CGDisplayBounds(CGMainDisplayID()).height
 
-    var isReceiving: Bool { surface.isReceiving }
+    var isReceiving: Bool { surface.scene.phase == .emerge }
 
-    deinit {
-        surface.resetState()
+    /// Cursor inside the recognition zone without pushing.
+    func hover(screen: MacScreen, edge: Edge, point: Point) {
+        let s = surface.scene
+        switch s.phase {
+        case .idle, .cancel: break
+        case .approach: if s.push > 0 { return }
+        case .absorb, .emerge: return
+        }
+        prepare(screen: screen, edge: edge, point: point)
+        s.approach(push: 0)
+        surface.kick()
+    }
+
+    /// Cursor left the recognition zone.
+    func endHover() {
+        let s = surface.scene
+        guard panel?.isVisible == true, s.phase == .approach, s.push == 0 else { return }
+        s.cancel(); surface.kick()
     }
 
     func sending(screen: MacScreen, edge: Edge, point: Point, progress: Double, direction: Point = Point(0, 0)) {
+        guard surface.scene.phase != .absorb else { return }
         prepare(screen: screen, edge: edge, point: point)
-        surface.updateSending(progress: progress, direction: direction)
+        surface.scene.approach(push: max(0.02, progress))
+        surface.kick()
     }
 
     func sent() {
         guard panel?.isVisible == true else { return }
-        surface.finishSending()
+        surface.scene.absorb(); surface.kick()
     }
 
     func cancelSending() {
-        guard panel?.isVisible == true else { return }
-        surface.cancelSending()
+        guard panel?.isVisible == true, surface.scene.phase == .approach else { return }
+        surface.scene.cancel(); surface.kick()
     }
 
     func returned(screen: MacScreen, edge: Edge, point: Point, direction: Point = Point(0, 0)) {
         prepare(screen: screen, edge: edge, point: point)
-        surface.beginReceive(direction: direction)
+        surface.scene.emerge(); surface.kick()
     }
 
     func updateReceive(screen: MacScreen, point: Point, direction: Point) {
-        guard surface.isReceiving else { return }
-        let s = activeScreen ?? screen
-        let r = s.bounds
-        surface.contact = NSPoint(x: point.x - r.x, y: r.height - (point.y - r.y))
-        let emerged: Double
-        switch activeEdge {
-        case .bottom: emerged = max(0, r.maxY - point.y - 3)
-        case .top: emerged = max(0, point.y - r.y - 3)
-        case .right: emerged = max(0, r.maxX - point.x - 3)
-        case .left: emerged = max(0, point.x - r.x - 3)
-        }
-        surface.updateReceive(emerged: emerged, direction: direction)
+        guard isReceiving else { return }
+        surface.scene.cursor = Self.local(point, (activeScreen ?? screen).bounds, activeEdge)
+        surface.kick()
     }
 
     func dismiss() {
         guard panel?.isVisible == true else { return }
-        surface.dismiss()
+        surface.scene.cancel(); surface.kick()
     }
 
     // Compatibility shims for preview/legacy call sites.
@@ -66,6 +82,16 @@ final class EdgeTransition {
     func entering() {}
     func entered() { sent() }
 
+    /// (along the edge, distance in from the edge) in points.
+    private static func local(_ p: Point, _ r: Rect, _ edge: Edge) -> CGPoint {
+        switch edge {
+        case .bottom: return CGPoint(x: p.x - r.x, y: max(0, r.maxY - 1 - p.y))
+        case .top: return CGPoint(x: p.x - r.x, y: max(0, p.y - r.y))
+        case .left: return CGPoint(x: p.y - r.y, y: max(0, p.x - r.x))
+        case .right: return CGPoint(x: p.y - r.y, y: max(0, r.maxX - 1 - p.x))
+        }
+    }
+
     private func prepare(screen: MacScreen, edge: Edge, point: Point) {
         if activeScreen?.id != screen.id || panel?.isVisible != true {
             cachedPrimaryHeight = CGDisplayBounds(CGMainDisplayID()).height
@@ -73,7 +99,7 @@ final class EdgeTransition {
         activeScreen = screen
         let r = screen.bounds, primaryHeight = cachedPrimaryHeight
         let y = primaryHeight - r.maxY
-        let extent = 96.0
+        let extent = Self.extent
         let frame: NSRect
         switch edge {
         case .right: frame = NSRect(x: r.maxX - extent, y: y, width: extent, height: r.height)
@@ -96,14 +122,259 @@ final class EdgeTransition {
         if edgeChanged {
             panel!.setFrame(frame, display: false)
             surface.frame = NSRect(origin: .zero, size: frame.size)
-            surface.configureEdgeGeometry()
         }
         surface.edge = edge
-        surface.contact = NSPoint(x: point.x - r.x, y: r.height - (point.y - r.y))
-        if edgeChanged || !panel!.isVisible { surface.resetState() }
+        if edgeChanged || !panel!.isVisible { surface.scene.reset() }
+        surface.scene.cursor = Self.local(point, r, edge)
         if !panel!.isVisible { panel!.orderFrontRegardless() }
     }
 }
+
+// MARK: - Motion
+
+private struct Spring {
+    var x: Double, v = 0.0, target: Double
+    var k: Double, c: Double
+    init(_ x: Double, k: Double, zeta: Double) {
+        self.x = x; target = x; self.k = k; c = 2 * zeta * sqrt(k)
+    }
+    mutating func tune(k: Double, zeta: Double) { self.k = k; c = 2 * zeta * sqrt(k) }
+    mutating func step(_ dt: Double) {
+        var t = dt
+        while t > 0 {
+            let h = min(t, 1.0 / 480)
+            v += (-k * (x - target) - c * v) * h
+            x += v * h
+            t -= h
+        }
+    }
+    mutating func snap(_ value: Double) { x = value; v = 0; target = value }
+    var settled: Bool { abs(x - target) < 0.02 && abs(v) < 0.05 }
+}
+
+/// All lengths in points; `cursor.x` runs along the edge, `cursor.y` is the distance in from it.
+private final class LiquidScene {
+    enum Phase { case idle, approach, absorb, emerge, cancel }
+    private(set) var phase: Phase = .idle
+    private var phaseTime = 0.0
+    private(set) var push = 0.0
+    var cursor = CGPoint.zero
+    /// Receive: the bead has pinched off the surface.
+    private(set) var detached = false
+    private var detachTime = 0.0
+    /// Smooth-union radius; shrinks as the liquid is stretched so the neck thins before it pinches.
+    private var blend = 18.0
+    /// Distance in from the edge (pt) where the stretched liquid pinches off.
+    static let pinch = 46.0
+
+    // Pool: glass lens lying on the edge.
+    var poolX = Spring(0, k: 260, zeta: 0.85)
+    var poolW = Spring(0, k: 300, zeta: 0.7)
+    var poolH = Spring(0, k: 380, zeta: 0.62)
+    // Drop: glass bead carrying the cursor.
+    var dropX = Spring(0, k: 520, zeta: 0.8)
+    var dropY = Spring(0, k: 520, zeta: 0.72)
+    var dropW = Spring(0, k: 240, zeta: 0.78)
+    var dropH = Spring(0, k: 380, zeta: 0.6)
+    // Ripple beads sliding outward along the edge after an absorb.
+    var rippleOff = Spring(0, k: 90, zeta: 1.0)
+    var rippleS = Spring(0, k: 160, zeta: 0.9)
+
+    private var all: [WritableKeyPath<LiquidScene, Spring>] {
+        [\.poolX, \.poolW, \.poolH, \.dropX, \.dropY, \.dropW, \.dropH, \.rippleOff, \.rippleS]
+    }
+
+    func reset() {
+        phase = .idle; phaseTime = 0; push = 0; detached = false; blend = 18
+        var me = self
+        for s in all { me[keyPath: s].snap(0) }
+    }
+
+    private var empty: Bool {
+        (poolW.x < 1 || poolH.x < 0.15) && (dropW.x < 0.8 || dropH.x < 0.8) && rippleS.x < 0.3
+    }
+
+    func approach(push newPush: Double) {
+        if phase == .idle || (phase != .approach && empty) {
+            dropX.snap(cursor.x); dropY.snap(cursor.y); poolX.snap(cursor.x)
+            dropW.snap(0); dropH.snap(0); poolW.snap(0); poolH.snap(0); rippleS.snap(0)
+        }
+        if phase != .approach { phase = .approach; phaseTime = 0; detached = false; dropY.tune(k: 520, zeta: 0.72); poolH.tune(k: 380, zeta: 0.62); restoreDropSize() }
+        blend = 18
+        push = max(0, min(1, newPush))
+        let p = max(0, min(1, 1 - Double(cursor.y) / EdgeTransition.zone))
+        let near = p * p * (3 - 2 * p)
+        let q = push
+        let total = 0.45 * near + 0.55 * q
+        let on = p > 0.001 || q > 0
+        let d = on ? 15 + 4 * near - 6 * q : 0
+        dropX.target = Double(cursor.x)
+        dropW.target = d
+        dropH.target = d * (1 + 0.35 * q)                       // a slight tear as it drains
+        dropY.target = Double(cursor.y) - 0.22 * d - 0.9 * d * q
+        poolX.target = Double(cursor.x)
+        poolW.target = on ? 150 + 150 * total : 0
+        poolH.target = on ? 6 + 5 * total : 0
+        rippleS.target = 0
+    }
+
+    func absorb() {
+        if dropW.x < 4 || dropH.x < 4 {
+            dropX.snap(cursor.x); dropY.snap(max(0, cursor.y) - 3); dropW.snap(14); dropH.snap(14)
+            if poolW.x < 40 { poolX.snap(cursor.x); poolW.snap(150); poolH.snap(7) }
+        }
+        phase = .absorb; phaseTime = 0; push = 0; detached = false; blend = 18
+        dropY.tune(k: 900, zeta: 0.9); poolH.tune(k: 380, zeta: 0.62); restoreDropSize()
+        dropY.target = -40; dropW.target = 6; dropH.target = 30
+        poolW.target = 320; poolH.target = 12
+        rippleOff.snap(10); rippleOff.target = 170
+        rippleS.snap(14); rippleS.target = 0
+    }
+
+    func cancel() {
+        guard phase != .idle else { return }
+        phase = .cancel; phaseTime = 0; push = 0
+        dropW.target = 0; dropH.target = 0; poolW.target = 0; poolH.target = 0; rippleS.target = 0
+        dropY.target = Double(cursor.y)
+    }
+
+    func emerge() {
+        let x = Double(cursor.x)
+        let carry = phase == .approach && poolW.x > 40
+        phase = .emerge; phaseTime = 0; push = 0; detached = false
+        dropY.tune(k: 520, zeta: 0.72); poolH.tune(k: 380, zeta: 0.62); restoreDropSize()
+        if !carry { poolX.snap(x); poolW.snap(40); poolH.snap(2) }
+        dropX.snap(x); dropY.snap(-14); dropW.snap(20); dropH.snap(20)
+        rippleS.snap(0)
+        followCursor()
+    }
+
+    private func restoreDropSize() { dropW.tune(k: 240, zeta: 0.78); dropH.tune(k: 380, zeta: 0.6) }
+
+    /// Receive shape as a function of the cursor alone, never of elapsed time: while the cursor
+    /// stays near the surface the liquid holds; pulling it away stretches the swell (fast at first,
+    /// then stiffening), thins the neck and elongates the bead, until it pinches off.
+    private func followCursor() {
+        let e = max(0, Double(cursor.y))
+        if !detached && e > Self.pinch {
+            detached = true; detachTime = phaseTime
+            poolH.tune(k: 420, zeta: 0.38)                 // the surface snaps back and wobbles
+            dropW.tune(k: 900, zeta: 0.9); dropH.tune(k: 900, zeta: 0.9)
+            rippleOff.snap(8); rippleOff.target = 90
+            rippleS.snap(7); rippleS.target = 0
+        }
+        dropX.target = Double(cursor.x)
+        poolX.target = Double(cursor.x)
+        if !detached {
+            let s = min(1, e / Self.pinch)
+            let rise = 1 - (1 - s) * (1 - s)
+            poolW.target = 250 - 90 * s * s
+            poolH.target = 6 + 16 * rise
+            let r = 15 + 3 * (1 - s)
+            dropW.target = 2 * r * (1 - 0.18 * s)
+            dropH.target = 2 * r * (1 + 0.45 * s)
+            dropY.target = e - 6 - 4 * s
+            blend = 18 - 8 * s
+        } else {
+            // Beyond the surface: the bead rides the cursor and dissolves as it travels on.
+            let far = max(0, min(1, (e - Self.pinch) / 30))
+            let fade = max(far, min(1, (phaseTime - detachTime) / 0.18))
+            let d = 30 * (1 - fade)
+            dropW.target = d; dropH.target = d * 1.1
+            dropY.target = e - 6
+            poolW.target = 0; poolH.target = 0
+            blend = 10
+        }
+    }
+
+    /// Advances the motion; returns false once nothing is left to draw.
+    func step(_ dt: Double) -> Bool {
+        phaseTime += dt
+        switch phase {
+        case .absorb:
+            if phaseTime > 0.16 { poolW.target = 0; poolH.target = 0; dropW.target = 0; dropH.target = 0 }
+        case .emerge:
+            followCursor()
+        default: break
+        }
+        var me = self
+        for s in all { me[keyPath: s].step(dt) }
+        if phase != .approach && phase != .idle && phaseTime > 0.2 && empty { phase = .idle }
+        return phase != .idle
+    }
+
+    var settled: Bool { all.allSatisfy { self[keyPath: $0].settled } }
+
+    var field: LiquidField {
+        var f = LiquidField()
+        f.poolX = poolX.x; f.poolW = max(0, poolW.x); f.poolH = max(0, poolH.x)
+        f.rippleOff = rippleOff.x; f.rippleS = max(0, rippleS.x)
+        // Moving along the edge smears the bead in the direction of travel (volume-preserving).
+        let smear = min(0.35, abs(dropX.v) / 900)
+        f.dropX = dropX.x; f.dropY = dropY.x
+        f.dropW = max(0, dropW.x) * (1 + smear); f.dropH = max(0, dropH.x) * (1 - 0.4 * smear)
+        f.blend = blend
+        return f
+    }
+}
+
+/// The liquid's shape as a signed distance field (points; x along the edge, y in from it; negative
+/// inside). The lens is a height field with a (1-u^2)^2 profile - long, gentle shoulders - and the
+/// bead an ellipse, smooth-unioned so the two neck together like liquid.
+private struct LiquidField {
+    var poolX = 0.0, poolW = 0.0, poolH = 0.0
+    var rippleOff = 0.0, rippleS = 0.0
+    var dropX = 0.0, dropY = 0.0, dropW = 0.0, dropH = 0.0
+    var blend = 18.0
+
+    @inline(__always) private func bump(_ x: Double, _ cx: Double, _ halfW: Double, _ h: Double) -> (Double, Double) {
+        guard halfW > 0.5, h > 0.05 else { return (0, 0) }
+        let u = (x - cx) / halfW
+        if abs(u) >= 1 { return (0, 0) }
+        let a = 1 - u * u
+        return (h * a * a, h * 2 * a * (-2 * u) / halfW)           // height, slope
+    }
+
+    func distance(_ x: Double, _ y: Double) -> Double {
+        var (h, dh) = bump(x, poolX, poolW / 2, poolH)
+        if rippleS > 0.3 {
+            for side in [-1.0, 1.0] {
+                let r = bump(x, poolX + side * rippleOff, rippleS * 1.6, rippleS * 0.45)
+                if r.0 > h { h = r.0; dh = r.1 }
+            }
+        }
+        var d = h > 0.05 ? (y - h) / sqrt(1 + dh * dh) : (y < 0 ? y : max(y, 0.5) + 40)
+        if dropW > 0.8 && dropH > 0.8 {
+            let rx = dropW / 2, ry = dropH / 2
+            let q = hypot((x - dropX) / rx, (y - dropY) / ry)
+            let dd = (q - 1) * min(rx, ry)
+            let k = blend
+            let m = max(k - abs(d - dd), 0) / k
+            d = min(d, dd) - m * m * k / 4
+        }
+        return d
+    }
+
+    /// Area worth drawing as (along range, max inward), or nil when empty.
+    func extent(padding: Double) -> (a0: Double, a1: Double, depth: Double)? {
+        var a0 = Double.infinity, a1 = -Double.infinity, depth = 0.0
+        if poolW > 1 && poolH > 0.1 {
+            let half = max(poolW / 2, rippleS > 0.3 ? rippleOff + rippleS * 1.6 : 0)
+            a0 = poolX - half; a1 = poolX + half; depth = max(poolH, rippleS)
+        } else if rippleS > 0.3 {
+            let half = rippleOff + rippleS * 1.6
+            a0 = poolX - half; a1 = poolX + half; depth = rippleS
+        }
+        if dropW > 0.8 && dropH > 0.8 {
+            a0 = min(a0, dropX - dropW / 2); a1 = max(a1, dropX + dropW / 2)
+            depth = max(depth, dropY + dropH / 2)
+        }
+        guard a1 > a0, depth > 0 else { return nil }
+        return (a0 - padding, a1 + padding, depth + padding)
+    }
+}
+
+// MARK: - View
 
 private final class DisplayLinkProxy: NSObject {
     weak var target: EdgeSurface?
@@ -112,309 +383,48 @@ private final class DisplayLinkProxy: NSObject {
 }
 
 private final class EdgeSurface: NSView {
-    private enum Mode {
-        case idle
-        case sending
-        case sendRelease
-        case sendCancel
-        case receiveEmerge
-    }
-
-    var edge: Edge = .right
-    var contact = NSPoint.zero
+    let scene = LiquidScene()
+    var edge: Edge = .bottom
     var onFinished: (() -> Void)?
-    var isReceiving: Bool { mode == .receiveEmerge }
 
-    // Receive-tail / Receiver luminous wave layers (pure GPU CALayers, zero behind-window blur)
-    private let waveShadowLayer = CAShapeLayer()
-    private let waveContainerLayer = CALayer()
-    private let waveMaskLayer = CAShapeLayer()
-    private let waveGlowLayer = CAGradientLayer()
-    private let waveRimLayer = CAShapeLayer()
-    private let inwardChevronLayer = CAShapeLayer()
-
-    // Sender portal aperture layers (pure GPU CALayers)
-    private let slitShadowLayer = CAShapeLayer()
-    private let slitContainerLayer = CALayer()
-    private let slitMaskLayer = CAShapeLayer()
-    private let slitGlowLayer = CAGradientLayer()
-    private let slitRimLayer = CAShapeLayer()
-    private let outwardChevronLayer = CAShapeLayer()
-
-    private let extent = 96.0
-    private let emergeSpan = 128.0
-    private var mode: Mode = .idle
+    private let host = NSView()                 // clipped to the liquid by `maskLayer`
+    private let glass: NSView
+    private let maskLayer = CALayer()
+    private let rimLayer = CALayer()
+    private var maskBuf = [UInt8](), rimBuf = [UInt8]()
+    private let rgb = CGColorSpaceCreateDeviceRGB()
     private var ticker: CADisplayLink?
     private var tickerProxy: DisplayLinkProxy?
-    private var idleSleepTimer: Timer?
-    private var modeStartTime = 0.0
     private var lastTickTime = 0.0
-    private var lastMotionTime = 0.0
-
-    // Interpolated animation state
-    private var sendState = EdgeSendState()
-    private var targetAlong = 0.0
-    private var along = 0.0
-    private var targetTilt = 0.0
-    private var tilt = 0.0
-    private var targetE = 0.0
-    private var visualE = 0.0
-    private var detached = false
-    private var lastEmerged = 0.0
-    private var directionVec = Point(0, 0)
+    private var dirty = true
 
     override init(frame: NSRect) {
+        if #available(macOS 26.0, *) {
+            let g = NSGlassEffectView()
+            g.style = .clear
+            g.tintColor = NSColor.white.withAlphaComponent(0.04)
+            g.cornerRadius = 0
+            glass = g
+        } else {
+            let v = NSVisualEffectView()
+            v.material = .hudWindow; v.blendingMode = .behindWindow; v.state = .active
+            glass = v
+        }
         super.init(frame: frame)
         wantsLayer = true
-
-        // Receiver / tail wave layers: soft luminous ice-white spill with dark contrast rim
-        waveShadowLayer.fillColor = nil
-        waveShadowLayer.strokeColor = NSColor(calibratedRed: 0.04, green: 0.09, blue: 0.16, alpha: 0.26).cgColor
-        waveShadowLayer.lineWidth = 3.0
-        waveShadowLayer.zPosition = 8
-        layer?.addSublayer(waveShadowLayer)
-
-        waveContainerLayer.masksToBounds = true
-        waveContainerLayer.mask = waveMaskLayer
-        waveContainerLayer.zPosition = 10
-        layer?.addSublayer(waveContainerLayer)
-
-        waveGlowLayer.colors = [
-            NSColor.white.withAlphaComponent(0.95).cgColor,
-            NSColor(calibratedRed: 0.84, green: 0.93, blue: 1.0, alpha: 0.72).cgColor,
-            NSColor(calibratedRed: 0.56, green: 0.82, blue: 1.0, alpha: 0.18).cgColor,
-            NSColor(calibratedRed: 0.45, green: 0.76, blue: 1.0, alpha: 0.0).cgColor,
-        ]
-        waveGlowLayer.locations = [0.0, 0.32, 0.74, 1.0]
-        waveContainerLayer.addSublayer(waveGlowLayer)
-
-        waveRimLayer.fillColor = nil
-        waveRimLayer.strokeColor = NSColor.white.withAlphaComponent(0.92).cgColor
-        waveRimLayer.lineWidth = 1.5
-        waveRimLayer.zPosition = 12
-        layer?.addSublayer(waveRimLayer)
-
-        inwardChevronLayer.fillColor = nil
-        inwardChevronLayer.strokeColor = NSColor.white.withAlphaComponent(0.96).cgColor
-        inwardChevronLayer.lineWidth = 2.0
-        inwardChevronLayer.lineCap = .round
-        inwardChevronLayer.lineJoin = .round
-        inwardChevronLayer.shadowColor = NSColor(calibratedRed: 0.03, green: 0.08, blue: 0.18, alpha: 1.0).cgColor
-        inwardChevronLayer.shadowOpacity = 0.65
-        inwardChevronLayer.shadowRadius = 2.4
-        inwardChevronLayer.shadowOffset = .zero
-        inwardChevronLayer.zPosition = 14
-        inwardChevronLayer.bounds = NSRect(x: -14, y: -14, width: 28, height: 28)
-        inwardChevronLayer.path = Self.makeDoubleChevronPath()
-        layer?.addSublayer(inwardChevronLayer)
-
-        // Sender portal aperture layers: luminous ice-cyan/white bezel portal
-        slitShadowLayer.fillColor = nil
-        slitShadowLayer.strokeColor = NSColor(calibratedRed: 0.03, green: 0.09, blue: 0.18, alpha: 0.28).cgColor
-        slitShadowLayer.lineWidth = 2.8
-        slitShadowLayer.zPosition = 19
-        layer?.addSublayer(slitShadowLayer)
-
-        slitContainerLayer.masksToBounds = true
-        slitContainerLayer.mask = slitMaskLayer
-        slitContainerLayer.zPosition = 20
-        layer?.addSublayer(slitContainerLayer)
-
-        slitGlowLayer.colors = [
-            NSColor.white.withAlphaComponent(0.98).cgColor,
-            NSColor(calibratedRed: 0.80, green: 0.93, blue: 1.0, alpha: 0.78).cgColor,
-            NSColor(calibratedRed: 0.44, green: 0.78, blue: 1.0, alpha: 0.0).cgColor,
-        ]
-        slitGlowLayer.locations = [0.0, 0.42, 1.0]
-        slitContainerLayer.addSublayer(slitGlowLayer)
-
-        slitRimLayer.fillColor = nil
-        slitRimLayer.strokeColor = NSColor.white.withAlphaComponent(0.96).cgColor
-        slitRimLayer.lineWidth = 1.6
-        slitRimLayer.zPosition = 21
-        layer?.addSublayer(slitRimLayer)
-
-        outwardChevronLayer.fillColor = nil
-        outwardChevronLayer.strokeColor = NSColor.white.withAlphaComponent(0.98).cgColor
-        outwardChevronLayer.lineWidth = 2.0
-        outwardChevronLayer.lineCap = .round
-        outwardChevronLayer.lineJoin = .round
-        outwardChevronLayer.shadowColor = NSColor(calibratedRed: 0.02, green: 0.07, blue: 0.16, alpha: 1.0).cgColor
-        outwardChevronLayer.shadowOpacity = 0.72
-        outwardChevronLayer.shadowRadius = 2.4
-        outwardChevronLayer.shadowOffset = .zero
-        outwardChevronLayer.zPosition = 22
-        outwardChevronLayer.bounds = NSRect(x: -14, y: -14, width: 28, height: 28)
-        outwardChevronLayer.path = Self.makeDoubleChevronPath()
-        layer?.addSublayer(outwardChevronLayer)
+        host.wantsLayer = true
+        host.addSubview(glass)
+        host.isHidden = true
+        addSubview(host)
+        host.layer?.mask = maskLayer
+        host.layer?.addSublayer(rimLayer)        // above the glass, inside the clip
+        rimLayer.zPosition = 10
     }
-
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    deinit { ticker?.invalidate(); idleSleepTimer?.invalidate() }
 
-    func configureEdgeGeometry() {
-        waveShadowLayer.frame = bounds
-        waveContainerLayer.frame = bounds
-        waveMaskLayer.frame = bounds
-        waveRimLayer.frame = bounds
-        slitShadowLayer.frame = bounds
-        slitContainerLayer.frame = bounds
-        slitMaskLayer.frame = bounds
-        slitRimLayer.frame = bounds
-    }
-
-    func resetState() {
-        ticker?.invalidate(); ticker = nil; tickerProxy = nil
-        idleSleepTimer?.invalidate(); idleSleepTimer = nil
-        mode = .idle
-        sendState.reset()
-        tilt = 0; targetTilt = 0
-        targetE = 0; visualE = 0; detached = false; lastEmerged = 0
-        along = targetAlong
-        clearLayers()
-    }
-
-    func updateSending(progress: Double, direction: Point) {
-        let vertical = edge == .left || edge == .right
-        let length = vertical ? bounds.height : bounds.width
-        let pos = max(0, min(length, vertical ? contact.y : contact.x))
-        let nextTilt = normalizedTilt(direction: direction, vertical: vertical)
-        let mag = hypot(direction.x, direction.y)
-        directionVec = direction
-        lastMotionTime = CACurrentMediaTime()
-        idleSleepTimer?.invalidate(); idleSleepTimer = nil
-
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            ticker?.invalidate(); ticker = nil; tickerProxy = nil
-            mode = .sending
-            modeStartTime = lastMotionTime
-            renderSend(EdgeSendFrame(along: pos, halfSpan: 64, depth: 12.0, skew: 0, coreAlpha: 0.85, rimAlpha: 0.92, chevronOffset: 13, chevronAlpha: 0.85))
-            return
-        }
-
-        let wasIdleOrStopped = mode == .idle || ticker == nil
-        let immediate = sendState.beginOrUpdateSending(pos: pos, progress: progress, tilt: nextTilt, directionMagnitude: mag)
-        if mode != .sending {
-            mode = .sending
-            modeStartTime = lastMotionTime
-        }
-        if wasIdleOrStopped {
-            renderSend(immediate)
-        }
-        ensureTicker()
-    }
-
-    func finishSending() {
-        guard mode == .sending || mode == .sendCancel else { return }
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            mode = .sendRelease
-            let started = CACurrentMediaTime()
-            modeStartTime = started
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-                guard let self, self.mode == .sendRelease, self.modeStartTime == started else { return }
-                self.stopAndFinish()
-            }
-            return
-        }
-        sendState.finishSending()
-        mode = .sendRelease
-        modeStartTime = CACurrentMediaTime()
-        ensureTicker()
-    }
-
-    func dismiss() { stopAndFinish() }
-
-    func cancelSending() {
-        if DesktopBuild.standalone && mode == .receiveEmerge { stopAndFinish(); return }
-        guard mode == .sending || mode == .sendRelease else { return }
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            stopAndFinish(); return
-        }
-        let frame = sendState.cancelSending()
-        if frame.finished {
-            stopAndFinish(); return
-        }
-        mode = .sendCancel
-        modeStartTime = CACurrentMediaTime()
-        ensureTicker()
-    }
-
-    func beginReceive(direction: Point) {
-        let vertical = edge == .left || edge == .right
-        let length = vertical ? bounds.height : bounds.width
-        let pos = max(0, min(length, vertical ? contact.y : contact.x))
-        let canCarryTail = (mode == .sending || mode == .sendRelease || mode == .sendCancel)
-            && sendState.current.tailBulge > 1.0
-            && abs(pos - sendState.current.along) < 120.0
-            && !DesktopBuild.standalone
-            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let carryBulge = canCarryTail ? sendState.current.tailBulge : 0.0
-        sendState.reset()
-
-        along = pos
-        targetAlong = along
-        directionVec = direction
-        tilt = normalizedTilt(direction: direction, vertical: vertical)
-        targetTilt = tilt
-        mode = .receiveEmerge
-        modeStartTime = CACurrentMediaTime()
-        lastTickTime = modeStartTime
-        lastMotionTime = modeStartTime
-        lastEmerged = 0
-        detached = false
-        if carryBulge > 0.0 {
-            let u = 1.0 - pow(max(0.0, 1.0 - min(0.85, carryBulge / 30.0)), 0.25)
-            visualE = min(0.20, 0.34 * u)
-            targetE = max(0.08, visualE + 0.04)
-        } else {
-            visualE = 0
-            targetE = 0.08
-        }
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            ticker?.invalidate(); ticker = nil; tickerProxy = nil
-            renderReceive(bulge: 16, skew: 0, bodyAlpha: 0.9, chevronInward: 14, chevronAlpha: 0.85)
-            let started = modeStartTime
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
-                guard let self, self.isReceiving, self.modeStartTime == started else { return }
-                self.stopAndFinish()
-            }
-            return
-        }
-        if carryBulge <= 0.0 {
-            renderReceive(bulge: 0, skew: 0, bodyAlpha: 0, chevronInward: 0, chevronAlpha: 0)
-        }
-        ensureTicker()
-    }
-
-    func updateReceive(emerged: Double, direction: Point) {
-        guard mode == .receiveEmerge, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        let vertical = edge == .left || edge == .right
-        let length = vertical ? bounds.height : bounds.width
-        if visualE < 0.55 && !DesktopBuild.standalone {
-            targetAlong = max(0, min(length, vertical ? contact.y : contact.x))
-            if hypot(direction.x, direction.y) > 0.4 {
-                directionVec = direction
-                let nextTilt = normalizedTilt(direction: direction, vertical: vertical)
-                targetTilt = targetTilt * 0.65 + nextTilt * 0.35
-            }
-        }
-        let nextE = min(1.0, max(0.0, emerged / emergeSpan))
-        if detached {
-            targetE = 1.0
-        } else {
-            targetE = max(0.05, nextE)
-            if nextE >= 0.86 { detached = true; targetE = 1.0 }
-        }
-        if hypot(direction.x, direction.y) > 0.2 || abs(emerged - lastEmerged) > 0.25 {
-            lastMotionTime = CACurrentMediaTime()
-        }
-        lastEmerged = emerged
-        idleSleepTimer?.invalidate(); idleSleepTimer = nil
-        ensureTicker()
-    }
-
-    private func ensureTicker() {
-        idleSleepTimer?.invalidate(); idleSleepTimer = nil
+    /// Something changed: make sure frames are running.
+    func kick() {
+        dirty = true
         guard ticker == nil else { return }
         lastTickTime = CACurrentMediaTime()
         let proxy = DisplayLinkProxy(self)
@@ -422,306 +432,121 @@ private final class EdgeSurface: NSView {
         let link = displayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick))
         link.add(to: .main, forMode: .common)
         ticker = link
-    }
-
-    private func pauseUntilIdleFade(delay: TimeInterval) {
-        ticker?.invalidate(); ticker = nil; tickerProxy = nil
-        idleSleepTimer?.invalidate()
-        let timer = Timer(timeInterval: max(0.01, delay), repeats: false) { [weak self] _ in
-            guard let self, self.mode == .receiveEmerge else { return }
-            self.ensureTicker()
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        idleSleepTimer = timer
+        step()
     }
 
     fileprivate func step() {
         let now = CACurrentMediaTime()
         let dt = min(0.05, max(0.001, now - lastTickTime))
         lastTickTime = now
-
-        switch mode {
-        case .idle:
-            stopAndFinish()
-        case .sending:
-            let frame = sendState.step(dt: dt)
-            renderSend(frame)
-            if sendState.isSettledInSending { ticker?.invalidate(); ticker = nil; tickerProxy = nil }
-        case .sendRelease, .sendCancel:
-            let frame = sendState.step(dt: dt)
-            if frame.finished {
-                stopAndFinish()
-            } else {
-                renderSend(frame)
-            }
-        case .receiveEmerge:
-            if DesktopBuild.standalone {
-                let elapsed = now - modeStartTime
-                let t = min(1.0, elapsed / 0.30)
-                let bulge = 22.0 * sin(.pi * t)
-                renderReceive(bulge: bulge, skew: 0, bodyAlpha: 0.85 * (1 - t), chevronInward: 8 + 14 * t, chevronAlpha: 0.85 * (1 - t))
-                if t >= 1 { stopAndFinish() }
-                return
-            }
-            let follow = 1.0 - exp(-24.0 * dt)
-            let tiltFollow = 1.0 - exp(-12.0 * dt)
-            along += (targetAlong - along) * follow
-            tilt += (targetTilt - tilt) * tiltFollow
-
-            let desiredE = detached ? 1.0 : targetE
-            if desiredE >= visualE {
-                let maxAdvance = dt / 0.20
-                visualE += min(maxAdvance, (desiredE - visualE) * follow)
-            } else if visualE < 0.65 {
-                visualE += (desiredE - visualE) * (1.0 - exp(-18.0 * dt))
-            }
-
-            let idleAge = now - lastMotionTime
-            let idleFade = idleAge > 0.65 ? max(0.0, 1.0 - (idleAge - 0.65) / 0.25) : 1.0
-
-            let peakPos = 0.34
-            let peakBulge = 30.0
-            let bulge: Double
-            let bodyAlpha: Double
-            let chevInward: Double
-            let chevAlpha: Double
-            if visualE <= peakPos {
-                let u = visualE / peakPos
-                bulge = peakBulge * easeOutQuart(u)
-                bodyAlpha = (0.35 + 0.65 * easeOutCubic(min(1.0, u / 0.28))) * idleFade
-                chevAlpha = min(1.0, max(0.0, (bulge - 7.0) / 14.0)) * idleFade
-                chevInward = 5.0 + bulge * (0.42 + 0.14 * easeOutCubic(u))
-            } else {
-                let u = (visualE - peakPos) / (1.0 - peakPos)
-                bulge = peakBulge * (1.0 - easeInOutCubic(u))
-                let fadeT = min(1.0, max(0.0, (u - 0.12) / 0.88))
-                bodyAlpha = (1.0 - smoothstep(fadeT)) * idleFade
-                let chevFade = min(1.0, u / 0.58)
-                chevAlpha = (1.0 - smoothstep(chevFade)) * idleFade
-                chevInward = max(5.0, 5.0 + bulge * 0.56 + 15.0 * easeOutCubic(chevFade))
-            }
-            renderReceive(bulge: bulge, skew: tilt * 10.0 * (bulge / peakBulge), bodyAlpha: bodyAlpha, chevronInward: chevInward, chevronAlpha: chevAlpha)
-            if visualE >= 0.992 || idleFade <= 0.01 {
-                stopAndFinish()
-            } else if idleAge < 0.65 && abs(targetAlong - along) < 0.02 && abs(targetTilt - tilt) < 0.002 && abs(desiredE - visualE) < 0.001 {
-                pauseUntilIdleFade(delay: 0.655 - idleAge)
-            }
+        guard scene.step(dt) else { finish(); return }
+        let holding = scene.phase == .approach || (scene.phase == .emerge && !scene.detached)
+        if holding && scene.settled && !dirty {
+            // Resting in the zone: stop ticking until the cursor or phase changes.
+            ticker?.invalidate(); ticker = nil; tickerProxy = nil
+            return
         }
+        dirty = false
+        render()
     }
 
-    private func stopAndFinish() {
+    private func finish() {
         ticker?.invalidate(); ticker = nil; tickerProxy = nil
-        idleSleepTimer?.invalidate(); idleSleepTimer = nil
-        mode = .idle
-        sendState.reset()
-        visualE = 0; targetE = 0; detached = false
-        clearLayers()
+        scene.reset()
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        host.isHidden = true; maskLayer.contents = nil; rimLayer.contents = nil
+        CATransaction.commit()
         onFinished?()
     }
 
-    private func clearLayers() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        waveShadowLayer.path = nil; waveMaskLayer.path = nil; waveRimLayer.path = nil
-        waveShadowLayer.opacity = 0; waveGlowLayer.opacity = 0; waveRimLayer.opacity = 0; inwardChevronLayer.opacity = 0
-        slitShadowLayer.path = nil; slitMaskLayer.path = nil; slitRimLayer.path = nil
-        slitShadowLayer.opacity = 0; slitGlowLayer.opacity = 0; slitRimLayer.opacity = 0; outwardChevronLayer.opacity = 0
-        CATransaction.commit()
-    }
-
-    private func ensureBoundsSynced() {
-        if waveContainerLayer.frame != bounds || slitContainerLayer.frame != bounds {
-            configureEdgeGeometry()
-        }
-    }
-
-    private func renderSend(_ frame: EdgeSendFrame) {
-        ensureBoundsSynced()
-        let vertical = edge == .left || edge == .right
-        let length = vertical ? bounds.height : bounds.width
-        let clampedAlong = max(0, min(length, frame.along))
-        let hasTail = frame.tailBulge > 0.25 && frame.tailAlpha > 0.01
-        let slitFillPath = frame.depth > 0.15 ? portalArchPath(along: clampedAlong, halfSpan: frame.halfSpan, bulge: frame.depth, skew: frame.skew, closed: true) : nil
-        let slitRimPath = frame.depth > 0.15 ? portalArchPath(along: clampedAlong, halfSpan: frame.halfSpan, bulge: frame.depth, skew: frame.skew, closed: false) : nil
-        let tailFillPath = hasTail ? portalArchPath(along: clampedAlong, halfSpan: 92.0, bulge: frame.tailBulge, skew: frame.skew, closed: true) : nil
-        let tailRimPath = hasTail ? portalArchPath(along: clampedAlong, halfSpan: 92.0, bulge: frame.tailBulge, skew: frame.skew, closed: false) : nil
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-
-        if hasTail {
-            waveShadowLayer.path = tailRimPath
-            waveShadowLayer.opacity = Float(frame.tailAlpha)
-            waveMaskLayer.path = tailFillPath
-            waveGlowLayer.frame = glowRect(along: clampedAlong, halfSpan: 92.0, depth: max(2.0, frame.tailBulge + 3.0))
-            configureGlowPoints(waveGlowLayer)
-            waveGlowLayer.opacity = Float(frame.tailAlpha)
-            waveRimLayer.path = tailRimPath
-            waveRimLayer.opacity = Float(frame.tailAlpha)
-        } else {
-            waveShadowLayer.path = nil; waveShadowLayer.opacity = 0
-            waveMaskLayer.path = nil; waveGlowLayer.opacity = 0
-            waveRimLayer.path = nil; waveRimLayer.opacity = 0
-        }
-        inwardChevronLayer.opacity = 0
-
-        slitShadowLayer.path = slitRimPath
-        slitShadowLayer.opacity = Float(min(1.0, frame.coreAlpha))
-        slitMaskLayer.path = slitFillPath
-        slitGlowLayer.frame = glowRect(along: clampedAlong, halfSpan: frame.halfSpan, depth: max(2.0, frame.depth + 3.0))
-        configureGlowPoints(slitGlowLayer)
-        slitGlowLayer.opacity = Float(min(1.0, frame.coreAlpha))
-
-        slitRimLayer.path = slitRimPath
-        slitRimLayer.opacity = Float(min(1.0, frame.rimAlpha))
-
-        if frame.chevronAlpha > 0.01 {
-            let angle = outwardArrowAngle(vx: directionVec.x, vy: -directionVec.y)
-            outwardChevronLayer.position = local(frame.chevronOffset, min(length, max(0, clampedAlong + frame.skew * 0.45)))
-            outwardChevronLayer.transform = CATransform3DMakeRotation(angle, 0, 0, 1)
-            outwardChevronLayer.opacity = Float(min(1.0, frame.chevronAlpha))
-        } else {
-            outwardChevronLayer.opacity = 0
-        }
-        CATransaction.commit()
-    }
-
-    private func renderReceive(bulge: Double, skew: Double, bodyAlpha: Double, chevronInward: Double, chevronAlpha: Double) {
-        ensureBoundsSynced()
-        let halfSpan = DesktopBuild.standalone ? 64.0 : 104.0
-        if bulge > 0.2 && bodyAlpha > 0.01 {
-            sendState.seedFromReceive(along: along, halfSpan: halfSpan, bulge: bulge, skew: skew, bodyAlpha: bodyAlpha)
-        }
-        let fillPath = bulge > 0.2 ? portalArchPath(along: along, halfSpan: halfSpan, bulge: bulge, skew: skew, closed: true) : nil
-        let rimPath = bulge > 0.2 ? portalArchPath(along: along, halfSpan: halfSpan, bulge: bulge, skew: skew, closed: false) : nil
-        let angle = inwardArrowAngle(vx: directionVec.x, vy: -directionVec.y)
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        waveShadowLayer.path = rimPath
-        waveShadowLayer.opacity = Float(min(1.0, bodyAlpha))
-        waveMaskLayer.path = fillPath
-        waveGlowLayer.frame = glowRect(along: along, halfSpan: halfSpan, depth: max(2.0, bulge + 3.0))
-        configureGlowPoints(waveGlowLayer)
-        waveGlowLayer.opacity = Float(min(1.0, bodyAlpha))
-        waveRimLayer.path = rimPath
-        waveRimLayer.opacity = Float(min(1.0, bodyAlpha))
-
-        slitShadowLayer.opacity = 0
-        slitGlowLayer.opacity = 0
-        slitRimLayer.opacity = 0
-        outwardChevronLayer.opacity = 0
-
-        let length = edge == .left || edge == .right ? bounds.height : bounds.width
-        inwardChevronLayer.position = local(chevronInward, min(length, max(0, along + skew * 0.55)))
-        inwardChevronLayer.transform = CATransform3DMakeRotation(angle, 0, 0, 1)
-        inwardChevronLayer.opacity = Float(min(1.0, chevronAlpha * bodyAlpha))
-        CATransaction.commit()
-    }
-
-    private func glowRect(along: Double, halfSpan: Double, depth: Double) -> NSRect {
-        let d = max(2.0, depth)
+    /// View point -> (along, inward) for the active edge.
+    @inline(__always) private func toField(_ vx: Double, _ vy: Double) -> (Double, Double) {
+        let W = Double(bounds.width), H = Double(bounds.height)
         switch edge {
-        case .right: return NSRect(x: extent - d, y: along - halfSpan, width: d, height: halfSpan * 2)
-        case .left: return NSRect(x: 0, y: along - halfSpan, width: d, height: halfSpan * 2)
-        case .top: return NSRect(x: along - halfSpan, y: extent - d, width: halfSpan * 2, height: d)
-        case .bottom: return NSRect(x: along - halfSpan, y: 0, width: halfSpan * 2, height: d)
+        case .bottom: return (vx, vy)
+        case .top: return (vx, H - vy)
+        case .left: return (H - vy, vx)
+        case .right: return (H - vy, W - vx)
         }
     }
 
-    private func configureGlowPoints(_ grad: CAGradientLayer) {
+    private func viewRect(a0: Double, a1: Double, depth: Double) -> NSRect {
+        let W = Double(bounds.width), H = Double(bounds.height)
+        let r: NSRect
         switch edge {
-        case .right: grad.startPoint = CGPoint(x: 1, y: 0.5); grad.endPoint = CGPoint(x: 0, y: 0.5)
-        case .left: grad.startPoint = CGPoint(x: 0, y: 0.5); grad.endPoint = CGPoint(x: 1, y: 0.5)
-        case .top: grad.startPoint = CGPoint(x: 0.5, y: 1); grad.endPoint = CGPoint(x: 0.5, y: 0)
-        case .bottom: grad.startPoint = CGPoint(x: 0.5, y: 0); grad.endPoint = CGPoint(x: 0.5, y: 1)
+        case .bottom: r = NSRect(x: a0, y: 0, width: a1 - a0, height: depth)
+        case .top: r = NSRect(x: a0, y: H - depth, width: a1 - a0, height: depth)
+        case .left: r = NSRect(x: 0, y: H - a1, width: depth, height: a1 - a0)
+        case .right: r = NSRect(x: W - depth, y: H - a1, width: depth, height: a1 - a0)
         }
+        return r.integral.intersection(bounds)
     }
 
-    /// Damped directional tilt so horizontal wiggling along an edge never whips the crest side-to-side.
-    private func normalizedTilt(direction: Point, vertical: Bool) -> Double {
-        let vx = direction.x, vy = -direction.y
-        let tangent = vertical ? vy : vx
-        let normal = abs(vertical ? vx : vy)
-        let denom = hypot(tangent, max(18.0, normal + 18.0))
-        let raw = denom > 0.001 ? tangent / denom : 0.0
-        return min(0.70, max(-0.70, raw))
-    }
-
-    /// Wide cosine-like bell arch (soft crest, no sharp triangle peak).
-    private func portalArchPath(along: Double, halfSpan: Double, bulge: Double, skew: Double, closed: Bool = true) -> CGPath {
-        let length = edge == .left || edge == .right ? bounds.height : bounds.width
-        let peak = min(max(2.0, length - 2.0), max(min(2.0, length), along + skew))
-        let s0 = min(peak - 16.0, along - halfSpan)
-        let s1 = max(peak + 16.0, along + halfSpan)
-        let path = CGMutablePath()
-        if closed {
-            path.move(to: local(-2, s0))
-            path.addLine(to: local(0, s0))
-        } else {
-            path.move(to: local(0, s0))
+    private func render() {
+        let f = scene.field
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard let ext = f.extent(padding: 6) else { host.isHidden = true; return }
+        let box = viewRect(a0: ext.a0, a1: ext.a1, depth: min(ext.depth, EdgeTransition.extent))
+        guard box.width >= 1, box.height >= 1 else { host.isHidden = true; return }
+        var scale = Double(window?.backingScaleFactor ?? 1)
+        if Double(box.width * box.height) * scale * scale > 220_000 { scale = 1 }
+        host.isHidden = false
+        host.frame = box
+        glass.frame = host.bounds.insetBy(dx: -40, dy: -40)   // its own rim stays outside the clip
+        maskLayer.frame = host.bounds
+        rimLayer.frame = host.bounds
+        maskLayer.contentsScale = scale
+        rimLayer.contentsScale = scale
+        let w = max(1, Int((Double(box.width) * scale).rounded())), h = max(1, Int((Double(box.height) * scale).rounded()))
+        if maskBuf.count < w * h * 4 { maskBuf = [UInt8](repeating: 0, count: w * h * 4); rimBuf = maskBuf }
+        // Glisse's rim, measured off iOS: a line brightest at the very edge and gone ~1.2px in,
+        // a soft glow a fifth as bright inside it, lit from the upper left with a weaker echo
+        // from the lower right.
+        let lx = -0.55, ly = 0.83
+        let px = 1 / scale
+        let ox = Double(box.minX), oy = Double(box.minY)
+        let dist: (Double, Double) -> Double = { vx, vy in
+            let (a, n) = self.toField(vx, vy)
+            return f.distance(a, n)
         }
-        path.addCurve(to: local(bulge, peak), control1: local(0, lerp(s0, peak, 0.34)), control2: local(bulge, lerp(s0, peak, 0.62)))
-        path.addCurve(to: local(0, s1), control1: local(bulge, lerp(peak, s1, 0.38)), control2: local(0, lerp(peak, s1, 0.66)))
-        if closed {
-            path.addLine(to: local(-2, s1))
-            path.closeSubpath()
+        maskBuf.withUnsafeMutableBufferPointer { mask in
+            rimBuf.withUnsafeMutableBufferPointer { rim in
+                for j in 0..<h {
+                    let vy = oy + (Double(h - 1 - j) + 0.5) * px
+                    for i in 0..<w {
+                        let vx = ox + (Double(i) + 0.5) * px
+                        let d = dist(vx, vy)
+                        let a = max(0, min(1, 0.5 - d / px))
+                        let o = (j * w + i) * 4
+                        let mv = UInt8(a * 255)
+                        mask[o] = mv; mask[o + 1] = mv; mask[o + 2] = mv; mask[o + 3] = mv
+                        var r = 0.0
+                        if d < 0.5 && d > -6 {
+                            let gx = dist(vx + 0.5, vy) - dist(vx - 0.5, vy)
+                            let gy = dist(vx, vy + 0.5) - dist(vx, vy - 0.5)
+                            let gl = max(1e-6, hypot(gx, gy))
+                            let dot = (gx * lx + gy * ly) / gl
+                            let key = max(0, dot), echo = max(0, -dot) * 0.45
+                            let line = exp(-pow((d + 0.45) / 0.65, 2))
+                            let glow = 0.2 * exp(-pow((d + 2.6) / 2.2, 2))
+                            r = min(1, (line + glow) * (0.18 + 0.82 * (key + echo)) * 0.85) * a
+                        }
+                        let v = UInt8(r * 255)
+                        rim[o] = v; rim[o + 1] = v; rim[o + 2] = v; rim[o + 3] = v
+                    }
+                }
+            }
         }
-        return path
+        maskLayer.contents = image(maskBuf, w, h)
+        rimLayer.contents = image(rimBuf, w, h)
     }
 
-    /// Clean nested double chevron pointing along +X.
-    private static func makeDoubleChevronPath() -> CGPath {
-        let p = CGMutablePath()
-        // Leading chevron
-        p.move(to: CGPoint(x: -1.5, y: 5.0))
-        p.addLine(to: CGPoint(x: 4.5, y: 0))
-        p.addLine(to: CGPoint(x: -1.5, y: -5.0))
-        // Trailing subtle chevron
-        p.move(to: CGPoint(x: -6.5, y: 3.8))
-        p.addLine(to: CGPoint(x: -1.8, y: 0))
-        p.addLine(to: CGPoint(x: -6.5, y: -3.8))
-        return p
+    private func image(_ buf: [UInt8], _ w: Int, _ h: Int) -> CGImage? {
+        let data = Data(buf[0..<(w * h * 4)]) as CFData
+        guard let p = CGDataProvider(data: data) else { return nil }
+        return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+                       space: rgb, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                       provider: p, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
-
-    private func inwardArrowAngle(vx: Double, vy: Double) -> Double {
-        let speed = hypot(vx, vy)
-        let normX = speed > 0.3 ? vx / speed : 0
-        let normY = speed > 0.3 ? vy / speed : 0
-        let clampTangent = { (v: Double) in min(0.45, max(-0.45, v * 0.55)) }
-        switch edge {
-        case .right: return atan2(clampTangent(normY), -1.0)
-        case .left: return atan2(clampTangent(normY), 1.0)
-        case .top: return atan2(-1.0, clampTangent(normX))
-        case .bottom: return atan2(1.0, clampTangent(normX))
-        }
-    }
-
-    private func outwardArrowAngle(vx: Double, vy: Double) -> Double {
-        let speed = hypot(vx, vy)
-        let normX = speed > 0.3 ? vx / speed : 0
-        let normY = speed > 0.3 ? vy / speed : 0
-        let clampTangent = { (v: Double) in min(0.40, max(-0.40, v * 0.5)) }
-        switch edge {
-        case .right: return atan2(clampTangent(normY), 1.0)
-        case .left: return atan2(clampTangent(normY), -1.0)
-        case .top: return atan2(1.0, clampTangent(normX))
-        case .bottom: return atan2(-1.0, clampTangent(normX))
-        }
-    }
-
-    private func local(_ inward: Double, _ along: Double) -> CGPoint {
-        switch edge {
-        case .right: return CGPoint(x: extent - inward, y: along)
-        case .left: return CGPoint(x: inward, y: along)
-        case .top: return CGPoint(x: along, y: extent - inward)
-        case .bottom: return CGPoint(x: along, y: inward)
-        }
-    }
-
-    private func lerp(_ a: Double, _ b: Double, _ t: Double) -> Double { a + (b - a) * t }
-    private func easeOutCubic(_ t: Double) -> Double { 1.0 - pow(1.0 - t, 3.0) }
-    private func easeOutQuart(_ t: Double) -> Double { 1.0 - pow(1.0 - t, 4.0) }
-    private func easeInOutCubic(_ t: Double) -> Double { t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2 }
-    private func smoothstep(_ t: Double) -> Double { let x = min(1, max(0, t)); return x * x * (3 - 2 * x) }
 }

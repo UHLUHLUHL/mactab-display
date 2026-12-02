@@ -1487,11 +1487,13 @@ final class ShareController {
             if transition.isReceiving {
                 transition.updateReceive(screen:macScreen,point:p,direction:d)
             }
+            var hovering = false
             if !tabletLocked, validLayout, !macInjector.hasHeldInput,
                CGEventSource.buttonState(.combinedSessionState,button:.left) == false,
                CGEventSource.buttonState(.combinedSessionState,button:.right) == false {
                 pruneReleasedLocalKeys()
                 if localKeys.isEmpty {
+                if edgePush.lastContact == 0 { hovering = updateEdgeHover(p) }
                 if usingFreeArrangement {
                     let fa = freeArrangement
                     if let hit = screens.lazy.compactMap({ s -> (MacScreen, EdgeBridge, Point)? in
@@ -1535,6 +1537,24 @@ final class ShareController {
                 if tabletOverlay { sendTransport(["type":"transition","phase":"cancel"]) }
                 syncTrackpadMode(); syncWatchdog()
             }
+            if !hovering { transition.endHover() }
+        }
+        return false
+    }
+    /// Shows the approach bead while the cursor is inside the recognition zone of a tablet edge.
+    private func updateEdgeHover(_ p: Point) -> Bool {
+        let margin = EdgeTransition.zone + 1
+        if usingFreeArrangement {
+            let fa = freeArrangement
+            for s in screens {
+                if let c = fa.crossing(at: p, macScreen: s, margin: margin) {
+                    transition.hover(screen: s, edge: c.bridge.macEdge, point: p)
+                    return true
+                }
+            }
+        } else if layout.boundaryPoint(at: p, mac: macScreen.bounds, width: targetWidth, height: targetHeight, margin: margin) != nil {
+            transition.hover(screen: macScreen, edge: layout.edge, point: p)
+            return true
         }
         return false
     }

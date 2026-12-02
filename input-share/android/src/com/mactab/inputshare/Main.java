@@ -30,6 +30,7 @@ public final class Main {
     private int[] dimensions;
     private LocalSocket socket;
     private EdgeOverlay overlay;
+    private String overlayEdge;
     private ScheduledFuture<?> overlayTimeout;
     private long overlayGeneration;
     // Peek auto-cancel: one self-rearming check instead of a new timer task per peek packet.
@@ -229,6 +230,7 @@ public final class Main {
             }
             if (!seek(x, y)) { emit(state("rejected").put("reason", "cursor_alignment_failed"), true); return; }
             active = true; heardNs = System.nanoTime(); lastInputNs = heardNs;
+            overlayEdge = m.optString("edge", "").isEmpty() ? null : m.optString("edge");
             if (overlay != null && m.has("edge")) {
                 if (overlayTimeout != null) overlayTimeout.cancel(false);
                 overlayGeneration++;
@@ -334,6 +336,7 @@ public final class Main {
                         PointF p = android.position();
                         boolean emerging = overlay != null && overlay.isEmerging();
                         if (emerging) overlay.updateCursor(p.x, p.y);
+                        else if (overlay != null && overlayEdge != null) overlay.hover(overlayEdge, p.x, p.y, d[0], d[1]);
                         boolean posChanged = p.x != lastSentX || p.y != lastSentY;
                         boolean metaChanged = locked != lastSentLocked || !lastSentActive || epoch != lastSentEpoch || lastSeq != lastSentSeq
                                 || d[0] != lastSentW || d[1] != lastSentH || d[2] != lastSentRot;
