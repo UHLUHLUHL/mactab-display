@@ -720,6 +720,8 @@ final class EdgeOverlay implements AutoCloseable {
 
     private Canvas lockCanvasSmart() {
         if (tryHardwareCanvas) {
+            // A failure only downgrades this Surface; closeSurface() re-enables hardware rendering so a
+            // transient error never leaves 120Hz full-edge software drawing in place for good.
             try { return surface.lockHardwareCanvas(); }
             catch (Throwable ignored) { tryHardwareCanvas = false; }
         }
@@ -950,6 +952,7 @@ final class EdgeOverlay implements AutoCloseable {
     private void closeSurface() {
         layerVisible = false;
         trustedOverlayApplied = false;
+        tryHardwareCanvas = true;
         if (surface != null) { surface.release(); surface = null; }
         if (layer != null) {
             try { CONTROL_RELEASE.invoke(layer); } catch (Exception ignored) {}

@@ -94,7 +94,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             quit()
         }
     }
-    @objc func showWindow() { suppressInitialWindow = false; window.refresh(); window.showWindow(nil); NSApp.activate(ignoringOtherApps:true) }
+    @objc func showWindow() {
+        suppressInitialWindow = false; window.refresh(); window.showWindow(nil); NSApp.activate(ignoringOtherApps:true)
+        if !DesktopBuild.standalone { window.refreshDevices() }
+    }
     @objc func returnToMac() { controller.returnToMac(reason:"Mac으로 돌아왔습니다") }
     @objc func restoreWindows() { controller.restoreWindowsDesktop() }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows:Bool)->Bool {showWindow();return true}
@@ -175,12 +178,17 @@ final class ShareWindow: NSWindowController {
             }
         }
         build(); refresh()
-        if !controller.isPreview {
-            _ = NetworkTransport.startDiscovery { [weak self] peers in
-                self?.discoveredPeers = peers
-                self?.rebuildDeviceMenu()
-            }
-            refreshDevices()
+        if !controller.isPreview { refreshDevices() }
+    }
+    private var peerDiscoveryStarted = false
+    /// Windows peer discovery (Bonjour, UDP beacons, a /24 TCP scan) only feeds this window's device menu,
+    /// so it starts the first time the window is shown instead of on every background launch.
+    private func startPeerDiscoveryIfNeeded() {
+        guard !peerDiscoveryStarted, !controller.isPreview else { return }
+        peerDiscoveryStarted = true
+        _ = NetworkTransport.startDiscovery { [weak self] peers in
+            self?.discoveredPeers = peers
+            self?.rebuildDeviceMenu()
         }
     }
     required init?(coder:NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -327,8 +335,11 @@ final class ShareWindow: NSWindowController {
     }
     @objc func refreshDevices() {
         guard !controller.isPreview else { return }
-        NetworkTransport.refreshDiscovery()
-        discoveredPeers = NetworkTransport.currentPeers()
+        if DesktopBuild.standalone || window?.isVisible == true {
+            startPeerDiscoveryIfNeeded()
+            NetworkTransport.refreshDiscovery()
+            discoveredPeers = NetworkTransport.currentPeers()
+        }
         if DesktopBuild.standalone { rebuildDeviceMenu(); return }
         ADBTransport.devices { [weak self] result in
             guard let self else { return }

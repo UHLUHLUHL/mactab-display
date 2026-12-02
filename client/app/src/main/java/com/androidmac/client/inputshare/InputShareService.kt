@@ -140,7 +140,7 @@ class InputShareService : Service() {
     private val recoveryExec = Executors.newSingleThreadScheduledExecutor()
     private var recoveryTask: java.util.concurrent.ScheduledFuture<*>? = null
     @Volatile private var recoveryClient: ControlClient? = null
-    private var recoveryFailStreak = 0
+    @Volatile private var recoveryFailStreak = 0
 
     @Volatile private var worker: IInputWorker? = null
     @Volatile private var rebindAttempted = false
@@ -337,13 +337,22 @@ class InputShareService : Service() {
         recoveryTask?.cancel(false)
         recoveryTask = recoveryExec.schedule({
             if (directConnected || stopped.get()) return@schedule
-            val next = try {
-                if (workerReady && listenPort > 0 && workerFingerprint.length == 64) offerRecovery() else {
+            val next = if (workerReady && listenPort > 0 && workerFingerprint.length == 64) {
+                try {
+                    offerRecovery()
+                } catch (_: Exception) {
+                    // The Mac is asleep or unreachable (offerRecovery counted the failure): back off
+                    // 5s -> 40s instead of dialing it every 12s for as long as the service lives.
+                    // A network change retries at once.
+                    minOf(40L, 5L shl (maxOf(1, recoveryFailStreak) - 1))
+                }
+            } else {
+                try {
                     refreshWorker()
                     6L
+                } catch (_: Exception) {
+                    12L
                 }
-            } catch (_: Exception) {
-                12L
             }
             scheduleRecovery(next)
         }, delaySeconds, TimeUnit.SECONDS)
@@ -467,6 +476,10 @@ class InputShareService : Service() {
                 if (listenPort > 0 && !stopped.get()) {
                     Log.i(TAG, "Network changed -> refreshing NSD :$listenPort")
                     registerNsd(listenPort)
+                }
+                if (!stopped.get() && !directConnected) {
+                    recoveryFailStreak = 0
+                    scheduleRecovery(1)
                 }
             }
         }

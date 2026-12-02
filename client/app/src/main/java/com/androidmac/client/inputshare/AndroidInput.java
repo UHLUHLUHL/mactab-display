@@ -6,6 +6,7 @@ import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.InputEvent;
 import android.view.MotionEvent;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 /** Device-specific calls are isolated here. No guessed coordinates or global setting changes. */
@@ -18,6 +19,8 @@ final class AndroidInput {
     private final Method keyguard = Class.forName("android.view.IWindowManager").getMethod("isKeyguardLocked");
     private final Object displays;
     private final Method displayInfo;
+    // DisplayInfo width/height/rotation, resolved on first use (published whole via volatile).
+    private volatile Field[] infoFields;
 
     AndroidInput() throws Exception {
         Class<?> c = Class.forName("android.hardware.display.DisplayManagerGlobal");
@@ -34,18 +37,27 @@ final class AndroidInput {
 
     int[] display() throws Exception {
         Object d = displayInfo.invoke(displays, 0);
-        return new int[]{d.getClass().getField("logicalWidth").getInt(d),
-                d.getClass().getField("logicalHeight").getInt(d), d.getClass().getField("rotation").getInt(d)};
+        Field[] f = infoFields;
+        if (f == null) {
+            Class<?> t = d.getClass();
+            f = new Field[]{t.getField("logicalWidth"), t.getField("logicalHeight"), t.getField("rotation")};
+            infoFields = f;
+        }
+        return new int[]{f[0].getInt(d), f[1].getInt(d), f[2].getInt(d)};
     }
 
     boolean locked() throws Exception { return (Boolean) keyguard.invoke(window); }
 
     void scroll(float horizontal, float vertical, int buttons) throws Exception {
         PointF p = position();
+        scroll(p.x, p.y, horizontal, vertical, buttons);
+    }
+
+    void scroll(float x, float y, float horizontal, float vertical, int buttons) throws Exception {
         MotionEvent.PointerProperties props = new MotionEvent.PointerProperties();
         props.id = 0; props.toolType = MotionEvent.TOOL_TYPE_MOUSE;
         MotionEvent.PointerCoords coords = new MotionEvent.PointerCoords();
-        coords.x = p.x; coords.y = p.y;
+        coords.x = x; coords.y = y;
         coords.setAxisValue(MotionEvent.AXIS_HSCROLL, horizontal);
         coords.setAxisValue(MotionEvent.AXIS_VSCROLL, vertical);
         long now = SystemClock.uptimeMillis();

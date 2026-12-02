@@ -11,12 +11,14 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -33,9 +35,10 @@ import javax.net.ssl.SSLSocket;
  */
 public final class InputWorkerService extends IInputWorker.Stub {
     private static final String TAG = "MacTabInputWorker";
-    public static final int WORKER_VERSION = 6;
+    public static final int WORKER_VERSION = 9;
     private static final int PROTOCOL = 1;
     private static final long LEASE_NS = 1_500_000_000L;
+    private static final long PEEK_TIMEOUT_NS = 180_000_000L;
 
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "mactab-worker-timer");
@@ -49,6 +52,23 @@ public final class InputWorkerService extends IInputWorker.Stub {
     });
     private final ExecutorService tlsClientExec = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "mactab-worker-tls-client");
+        t.setDaemon(true);
+        return t;
+    });
+    // Pre-auth (TLS handshake + hello token) runs apart from the live session so a stray LAN peer can
+    // neither close the active socket nor hold the session thread.
+    private static final int MAX_PREAUTH = 4;
+    private static final long PREAUTH_DEADLINE_MS = 5000;
+    private static final int MAX_LINE_CHARS = 4096;
+    private final AtomicInteger preAuthCount = new AtomicInteger(0);
+    private final ExecutorService tlsAuthExec = Executors.newFixedThreadPool(MAX_PREAUTH, r -> {
+        Thread t = new Thread(r, "mactab-worker-tls-auth");
+        t.setDaemon(true);
+        return t;
+    });
+    // Closing an SSLSocket may block on close_notify, so deadlines never run on the sampler timer.
+    private final ScheduledExecutorService preAuthTimer = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "mactab-worker-tls-deadline");
         t.setDaemon(true);
         return t;
     });
@@ -102,7 +122,14 @@ public final class InputWorkerService extends IInputWorker.Stub {
     private ScheduledFuture<?> sampleFuture;
     private ScheduledFuture<?> overlayTimeout;
     private long overlayGeneration;
+    // Peek auto-cancel: one self-rearming check instead of a new timer task per peek packet.
+    private long peekGeneration, peekDeadlineNs;
+    private boolean peekWatchQueued;
+    private final Runnable peekWatch = this::checkPeekTimeout;
     private long lastDisplayCheckNs;
+    private long lastMetaRequestNs;
+    private float lastPosX, lastPosY;
+    private long lastPosNs;
     private long lastInputNs;
     private long lastEmitNs;
     private boolean cachedLocked;
@@ -436,13 +463,15 @@ public final class InputWorkerService extends IInputWorker.Stub {
         synchronized (this) {
             if (overlay == null || android == null) return;
             overlayGeneration++;
-            if (overlayTimeout != null) overlayTimeout.cancel(false);
+            if (overlayTimeout != null) { overlayTimeout.cancel(false); overlayTimeout = null; }
             try {
+                // Never call system_server here: this runs on the TLS reader thread, so a stalled
+                // WindowManager would stall every pointer packet behind it. Use the sampler's
+                // cached display/lock state and ask it to refresh off-lock when that is stale.
                 long now = System.nanoTime();
-                if (dimensions == null || now - lastDisplayCheckNs >= 250_000_000L) {
-                    dimensions = android.display();
-                    cachedLocked = android.locked();
-                    lastDisplayCheckNs = now;
+                if (!active && now - lastDisplayCheckNs >= 250_000_000L && now - lastMetaRequestNs >= 100_000_000L) {
+                    lastMetaRequestNs = now;
+                    if (sampleFuture == null || sampleFuture.getDelay(TimeUnit.MILLISECONDS) > 0) scheduleSampleLocked(0);
                 }
                 if (cachedLocked || "hide".equals(phase)) { overlay.hide(); return; }
                 if ("cancel".equals(phase)) { overlay.cancelPeek(); return; }
@@ -453,12 +482,12 @@ public final class InputWorkerService extends IInputWorker.Stub {
                     overlay.absorb(edge, finiteOr(position, 0.5f), d[0], d[1], finiteOr(tilt, 0f));
                 } else {
                     overlay.peek(edge, finiteOr(position, 0.5f), finiteOr(progress, 0f), d[0], d[1], finiteOr(tilt, 0f));
-                    long gen = overlayGeneration;
-                    overlayTimeout = timer.schedule(() -> {
-                        synchronized (InputWorkerService.this) {
-                            if (gen == overlayGeneration && overlay != null) overlay.cancelPeek();
-                        }
-                    }, 180, TimeUnit.MILLISECONDS);
+                    peekGeneration = overlayGeneration;
+                    peekDeadlineNs = System.nanoTime() + PEEK_TIMEOUT_NS;
+                    if (!peekWatchQueued) {
+                        peekWatchQueued = true;
+                        timer.schedule(peekWatch, PEEK_TIMEOUT_NS, TimeUnit.NANOSECONDS);
+                    }
                 }
             } catch (Throwable e) {
                 overlay.close(); overlay = null;
@@ -479,7 +508,10 @@ public final class InputWorkerService extends IInputWorker.Stub {
                 heardNs = received;
                 lastInputNs = received;
                 try {
-                    android.scroll(h, v, buttons);
+                    // The cursor only moves through input we inject, and that input keeps the sampler
+                    // at 10-16ms, so a recent sample spares one system_server IPC per scroll event.
+                    if (received - lastPosNs <= 50_000_000L) android.scroll(lastPosX, lastPosY, h, v, buttons);
+                    else android.scroll(h, v, buttons);
                     lastSeq = seq;
                     submitted = System.nanoTime();
                 } catch (Throwable ignoredErr) {}
@@ -599,13 +631,82 @@ public final class InputWorkerService extends IInputWorker.Stub {
                 Log.w(TAG, "Worker TLS accept error: " + e.getMessage());
                 continue;
             }
-            SSLSocket prev = activeTlsSocket;
-            activeTlsSocket = sock;
-            if (prev != null) {
-                try { prev.close(); } catch (Exception ignored) {}
+            // An unauthenticated peer must never disturb the live session: the active socket is only
+            // replaced after the hello token checks out, and pre-auth work is bounded in count and time.
+            if (preAuthCount.incrementAndGet() > MAX_PREAUTH) {
+                preAuthCount.decrementAndGet();
+                closeQuietly(sock);
+                continue;
             }
-            tlsClientExec.execute(() -> handleTlsClient(sock));
+            try {
+                tlsAuthExec.execute(() -> authenticateTlsClient(sock));
+            } catch (RejectedExecutionException e) {
+                preAuthCount.decrementAndGet();
+                closeQuietly(sock);
+            }
         }
+    }
+
+    private void authenticateTlsClient(SSLSocket sock) {
+        boolean handedOff = false;
+        ScheduledFuture<?> deadline = null;
+        try {
+            deadline = preAuthTimer.schedule(() -> closeQuietly(sock), PREAUTH_DEADLINE_MS, TimeUnit.MILLISECONDS);
+            sock.setTcpNoDelay(true);
+            sock.setSoTimeout(3500);
+            sock.startHandshake();
+
+            BufferedReader reader = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
+            String helloLine = readBoundedLine(reader, MAX_LINE_CHARS);
+            if (helloLine == null) return;
+            JSONObject hello = new JSONObject(helloLine);
+            if (!"hello".equals(hello.optString("type"))
+                    || hello.optInt("protocol") != PROTOCOL
+                    || !consumeToken(hello.optString("token"))) {
+                Log.w(TAG, "Worker rejected unauthenticated/expired TLS client from " + sock.getRemoteSocketAddress());
+                return;
+            }
+            // false: the deadline already fired and closed the socket.
+            if (!deadline.cancel(false)) return;
+
+            synchronized (tlsLock) {
+                if (tlsServerSocket == null) return; // stopTlsServer() raced the handshake.
+                SSLSocket prev = activeTlsSocket;
+                activeTlsSocket = sock;
+                closeQuietly(prev);
+            }
+            // tlsClientExec is single-threaded, so this session starts dispatching only after the
+            // replaced session's handler has released its inputs.
+            final BufferedReader sessionReader = reader;
+            tlsClientExec.execute(() -> handleTlsClient(sock, sessionReader));
+            handedOff = true;
+        } catch (Throwable e) {
+            Log.i(TAG, "Worker TLS pre-auth failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+        } finally {
+            preAuthCount.decrementAndGet();
+            if (deadline != null) deadline.cancel(false);
+            if (!handedOff) closeQuietly(sock);
+        }
+    }
+
+    /** Reads one '\n'-terminated line, refusing to buffer more than {@code maxChars} characters. */
+    static String readBoundedLine(BufferedReader in, int maxChars) throws IOException {
+        StringBuilder b = new StringBuilder(Math.min(maxChars, 512));
+        for (int c; (c = in.read()) != -1;) {
+            if (c == '\n') {
+                int n = b.length();
+                if (n > 0 && b.charAt(n - 1) == '\r') b.setLength(n - 1);
+                return b.toString();
+            }
+            if (b.length() >= maxChars) throw new IOException("control message too large");
+            b.append((char) c);
+        }
+        return null;
+    }
+
+    private static void closeQuietly(SSLSocket s) {
+        if (s == null) return;
+        try { s.close(); } catch (Exception ignored) {}
     }
 
     private static void enqueueControl(ArrayBlockingQueue<String> queue, String line) {
@@ -615,27 +716,14 @@ public final class InputWorkerService extends IInputWorker.Stub {
         }
     }
 
-    private void handleTlsClient(SSLSocket sock) {
+    /** Runs an already authenticated session (see {@link #authenticateTlsClient}). */
+    private void handleTlsClient(SSLSocket sock, BufferedReader reader) {
         final ArrayBlockingQueue<String> queue = new ArrayBlockingQueue<>(128);
         directOutgoingQueue = queue;
         final AtomicBoolean writerOpen = new AtomicBoolean(true);
         Thread writerThread = null;
-        boolean authenticated = false;
         try {
-            sock.setTcpNoDelay(true);
-            sock.setSoTimeout(3500);
-            sock.startHandshake();
-
-            BufferedReader reader = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
-            String helloLine = reader.readLine();
-            if (helloLine == null || helloLine.length() > 4096) return;
-            JSONObject hello = new JSONObject(helloLine);
-            if (!"hello".equals(hello.optString("type"))
-                    || hello.optInt("protocol") != PROTOCOL
-                    || !consumeToken(hello.optString("token"))) {
-                Log.w(TAG, "Worker rejected unauthenticated/expired TLS client from " + sock.getRemoteSocketAddress());
-                return;
-            }
+            if (sock.isClosed()) return; // Replaced or stopped while queued behind the previous session.
 
             writerThread = new Thread(() -> {
                 try {
@@ -673,7 +761,6 @@ public final class InputWorkerService extends IInputWorker.Stub {
                     .put("deviceName", Build.MODEL)
                     .toString());
 
-            authenticated = true;
             directClientConnected = true;
             String remote = String.valueOf(sock.getRemoteSocketAddress());
             Log.i(TAG, "Worker Direct TLS client authenticated from " + remote);
@@ -692,19 +779,22 @@ public final class InputWorkerService extends IInputWorker.Stub {
             queue.offer("__EOF__");
             try { sock.close(); } catch (Exception ignored) {}
             if (writerThread != null) writerThread.interrupt();
-            boolean wasActiveSock = (activeTlsSocket == sock);
             if (directOutgoingQueue == queue) directOutgoingQueue = null;
+            boolean wasActiveSock;
+            synchronized (tlsLock) {
+                wasActiveSock = (activeTlsSocket == sock);
+                if (wasActiveSock) activeTlsSocket = null;
+            }
+            // Release even when a newer authenticated session replaced this one: it is queued behind
+            // this handler and has not dispatched anything yet, so held keys/buttons never leak.
+            synchronized (this) {
+                releaseLocked();
+                hideOverlayLocked();
+                scheduleSampleLocked(1500);
+            }
             if (wasActiveSock) {
-                activeTlsSocket = null;
-                if (authenticated) {
-                    directClientConnected = false;
-                    synchronized (this) {
-                        releaseLocked();
-                        hideOverlayLocked();
-                        scheduleSampleLocked(1500);
-                    }
-                    notifyDirectClientState(false, "");
-                }
+                directClientConnected = false;
+                notifyDirectClientState(false, "");
             }
         }
     }
@@ -821,6 +911,8 @@ public final class InputWorkerService extends IInputWorker.Stub {
         Log.i(TAG, "destroy() called");
         stopTlsServer();
         tlsAcceptExec.shutdownNow();
+        tlsAuthExec.shutdownNow();
+        preAuthTimer.shutdownNow();
         tlsClientExec.shutdownNow();
         stopSamplerLocked();
         timer.shutdownNow();
@@ -894,6 +986,7 @@ public final class InputWorkerService extends IInputWorker.Stub {
             final boolean checkMeta;
             final int[] prevDims;
             final boolean prevLocked;
+            final long epochSnapshot;
             synchronized (InputWorkerService.this) {
                 if ((callback == null && directOutgoingQueue == null) || android == null) return;
                 inputRef = android;
@@ -902,6 +995,7 @@ public final class InputWorkerService extends IInputWorker.Stub {
                 checkMeta = !isActiveSnapshot || (nowBefore - lastDisplayCheckNs >= 250_000_000L);
                 prevDims = dimensions;
                 prevLocked = cachedLocked;
+                epochSnapshot = epoch;
             }
             // Perform system_server Binder IPC OUTSIDE the worker monitor lock so transient
             // WindowManager / Recents transitions never block mouse/touchpad/keyboard/heartbeat.
@@ -935,14 +1029,21 @@ public final class InputWorkerService extends IInputWorker.Stub {
                     return;
                 }
                 sampleErrorStreak = 0;
+                // enterSession/leaveSession ran while this sample was in system_server: its position and
+                // display snapshot belong to the previous session, so take a fresh sample instead.
+                if (epoch != epochSnapshot || active != isActiveSnapshot) {
+                    scheduleSampleLocked(active ? 12 : 1500);
+                    return;
+                }
                 try {
                     if (checkMeta) {
                         lastDisplayCheckNs = now;
                         cachedLocked = fetchedLocked;
                     }
-                    int[] d = fetchedDims;
-                    boolean locked = fetchedLocked;
+                    int[] d = checkMeta ? fetchedDims : dimensions;
+                    boolean locked = checkMeta ? fetchedLocked : cachedLocked;
                     PointF p = fetchedPos;
+                    lastPosX = p.x; lastPosY = p.y; lastPosNs = now;
                     String reason = null;
                     if (active && now - heardNs > LEASE_NS) reason = "lease_expired";
                     else if (active && locked) reason = "tablet_locked";
@@ -1024,6 +1125,7 @@ public final class InputWorkerService extends IInputWorker.Stub {
     private void releaseLocked() {
         active = false;
         buttons = 0;
+        lastPosNs = 0; // enterSession's seek moves the cursor; never reuse a previous session's sample.
         try { if (keyboard != null) keyboard.input(new byte[8]); } catch (Exception ignored) {}
         try { if (mouse != null) mouse.mouse(0, 0, 0); } catch (Exception ignored) {}
         try {
@@ -1037,6 +1139,21 @@ public final class InputWorkerService extends IInputWorker.Stub {
         } catch (Exception ignored) {}
         tpCount = 0;
         tpButton = false;
+    }
+
+    /** Cancels a peek that saw no further transition for PEEK_TIMEOUT_NS; re-arms while peeks keep coming. */
+    private void checkPeekTimeout() {
+        synchronized (this) {
+            if (peekGeneration != overlayGeneration || overlay == null) { peekWatchQueued = false; return; }
+            long left = peekDeadlineNs - System.nanoTime();
+            if (left > 0) {
+                try { timer.schedule(peekWatch, left, TimeUnit.NANOSECONDS); }
+                catch (java.util.concurrent.RejectedExecutionException e) { peekWatchQueued = false; }
+                return;
+            }
+            peekWatchQueued = false;
+            overlay.cancelPeek();
+        }
     }
 
     private void hideOverlayLocked() {

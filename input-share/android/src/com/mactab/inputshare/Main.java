@@ -32,6 +32,11 @@ public final class Main {
     private EdgeOverlay overlay;
     private ScheduledFuture<?> overlayTimeout;
     private long overlayGeneration;
+    // Peek auto-cancel: one self-rearming check instead of a new timer task per peek packet.
+    private static final long PEEK_TIMEOUT_NS = 180_000_000L;
+    private long peekGeneration, peekDeadlineNs;
+    private boolean peekWatchQueued;
+    private final Runnable peekWatch = this::checkPeekTimeout;
     private final StringBuilder lineBuf = new StringBuilder(256);
     private long lastDisplayCheckNs;
     private long lastInputNs;
@@ -169,7 +174,7 @@ public final class Main {
         if (type.equals("transition")) {
             if (overlay == null) return;
             overlayGeneration++;
-            if (overlayTimeout != null) overlayTimeout.cancel(false);
+            if (overlayTimeout != null) { overlayTimeout.cancel(false); overlayTimeout = null; }
             String phase = m.optString("phase");
             if (android.locked() || phase.equals("hide")) { overlay.hide(); return; }
             if (phase.equals("cancel")) { overlay.cancelPeek(); return; }
@@ -184,10 +189,12 @@ public final class Main {
                     overlay.absorb(edge, position, d[0], d[1], tilt);
                 } else {
                     overlay.peek(edge, position, finite(m.getDouble("progress")), d[0], d[1], tilt);
-                    long generation = overlayGeneration;
-                    overlayTimeout = timer.schedule(() -> { synchronized (Main.this) {
-                        if (generation == overlayGeneration && overlay != null) overlay.cancelPeek();
-                    } }, 180, TimeUnit.MILLISECONDS);
+                    peekGeneration = overlayGeneration;
+                    peekDeadlineNs = System.nanoTime() + PEEK_TIMEOUT_NS;
+                    if (!peekWatchQueued) {
+                        peekWatchQueued = true;
+                        timer.schedule(peekWatch, PEEK_TIMEOUT_NS, TimeUnit.NANOSECONDS);
+                    }
                 }
             } catch (Exception e) {
                 overlay.close(); overlay = null;
@@ -403,6 +410,19 @@ public final class Main {
             }
         } catch (Exception ignored) {}
         tpCount = 0; tpButton = false;
+    }
+    private void checkPeekTimeout() {
+        synchronized (this) {
+            if (peekGeneration != overlayGeneration || overlay == null) { peekWatchQueued = false; return; }
+            long left = peekDeadlineNs - System.nanoTime();
+            if (left > 0) {
+                try { timer.schedule(peekWatch, left, TimeUnit.NANOSECONDS); }
+                catch (java.util.concurrent.RejectedExecutionException e) { peekWatchQueued = false; }
+                return;
+            }
+            peekWatchQueued = false;
+            overlay.cancelPeek();
+        }
     }
     private void hideOverlay() {
         overlayGeneration++;

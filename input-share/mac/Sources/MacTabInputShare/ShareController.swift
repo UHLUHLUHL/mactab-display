@@ -226,6 +226,7 @@ final class ShareController {
     private static let authSuppression: TimeInterval = 12 * 60 * 60
     private var autoProbeInFlight = false
     private var lastAutoProbeAt = 0.0
+    private var autoProbeInterval = 2.0
     private var observations: [NSObjectProtocol] = []
     private var now: Double { ProcessInfo.processInfo.systemUptime }
 
@@ -325,17 +326,18 @@ final class ShareController {
             guard let self, self.connectingTransport == "windows" else { return }
             self.failed(text)
         }
-        if !DesktopBuild.standalone {
-            _ = DirectTabletTransport.startDiscovery { _ in }
-        }
         if settings.object(forKey:"sharesClipboard") != nil { sharesClipboard = settings.bool(forKey:"sharesClipboard") }
         exchange.onUpdate = { [weak self] in self?.onUpdate?() }
         netTransport.onExchangeSession = { [weak self] hello, endpoint, fingerprint in
             guard let self else { return }
             self.exchange.start(hello:hello,endpoint:endpoint,fingerprint:fingerprint,enabled:self.ready && self.sharingEnabled && self.sharesClipboard)
         }
-        _ = NetworkTransport.startDiscovery { [weak self] peers in
-            self?.autoConnectPeersIfDiscovered(peers)
+        // Only the Windows helper connects to discovered peers on its own. MacTab starts peer discovery
+        // when its settings window is shown, so idle launches never scan the LAN or browse Bonjour.
+        if DesktopBuild.standalone {
+            _ = NetworkTransport.startDiscovery { [weak self] peers in
+                self?.autoConnectPeersIfDiscovered(peers)
+            }
         }
         capture.onWarp = { [weak self] from, to in
             guard let self else { return }
@@ -608,7 +610,9 @@ final class ShareController {
         if !enabled {
             return (autoConnect && !manualStop) ? 2.5 : nil
         }
-        if !ready || tap == nil { return 0.15 }
+        // Waiting for the tablet only polls the recovery handoff, itself throttled to 0.5s.
+        if !ready { return 0.5 }
+        if tap == nil { return 0.15 }
         if owner.state != .local || macInjector.active || capture.engaged || edgePush.lastContact > 0 { return 0.05 }
         return 1.0
     }
@@ -718,6 +722,7 @@ final class ShareController {
             NSLog("Input Share transport stopped: %@ (%@)", activeTransport, manual ? "stop requested" : "system session inactive")
         }
         manualStop = manual
+        autoProbeInterval = 2.0 // Look for the tablet promptly again after sleep or a session switch.
         pendingDirect = nil
         directDeadline = nil
         connectingTransport = nil
@@ -1332,13 +1337,19 @@ final class ShareController {
             if DesktopBuild.standalone { autoConnectPeersIfDiscovered(NetworkTransport.currentPeers()); return }
             // Only the Galaxy Tab (ADB) is reached automatically here; Direct TLS sessions are started with
             // fresh single-use tokens from the authenticated MacTab control channel.
-            if autoConnect, !manualStop, !autoProbeInFlight, now - lastAutoProbeAt >= 2.0 {
+            // Each probe spawns `adb devices`, so back off while no device is attached (2s -> 30s).
+            if autoConnect, !manualStop, !autoProbeInFlight, now - lastAutoProbeAt >= autoProbeInterval {
                 lastAutoProbeAt = now
                 autoProbeInFlight = true
                 ADBTransport.devices { [weak self] result in
                     guard let self else { return }
                     self.autoProbeInFlight = false
-                    if case .success(let list) = result { self.autoConnectIfDiscovered(list) }
+                    if case .success(let list) = result, !list.isEmpty {
+                        self.autoProbeInterval = 2.0
+                        self.autoConnectIfDiscovered(list)
+                    } else {
+                        self.autoProbeInterval = min(30.0, self.autoProbeInterval * 2)
+                    }
                 }
             }
             return

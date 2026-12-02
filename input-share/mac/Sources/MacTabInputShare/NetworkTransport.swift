@@ -130,8 +130,10 @@ final class NetworkTransport {
 
     private static func startBonjourIfNeeded() {
         if browser != nil { return }
+        // Windows agents are never reachable over AWDL; browsing peer-to-peer would only wake
+        // the Wi-Fi radio's AWDL channel hopping and disturb the input link.
         let params = NWParameters.tcp
-        params.includePeerToPeer = true
+        params.includePeerToPeer = false
         let b = NWBrowser(for: .bonjour(type: "_mactab-input._tcp", domain: nil), using: params)
         b.browseResultsChangedHandler = { results, _ in
             let peers: [NetworkPeer] = results.compactMap { result in

@@ -66,28 +66,10 @@ final class DirectTabletTransport {
         let updatedAt: Double
     }
 
-    private static var browser: NWBrowser?
-    private static var discoveredServices: [(name: String, type: String, domain: String, fpPrefix: String?, model: String?)] = []
-    private static var listeners: [UUID: ([DirectTabletTarget]) -> Void] = [:]
-
     private static var handoffURL: URL {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
         return support.appendingPathComponent("MacTab", isDirectory: true).appendingPathComponent("input-share-direct.json")
-    }
-
-    @discardableResult
-    static func startDiscovery(onChange: @escaping ([DirectTabletTarget]) -> Void) -> UUID {
-        let id = UUID()
-        listeners[id] = onChange
-        startBonjourIfNeeded()
-        onChange([])
-        return id
-    }
-
-    static func refreshDiscovery() {
-        startBonjourIfNeeded()
-        notifyListeners()
     }
 
     /// Consumes and deletes the 0600 handoff file written by MacTab Go server after receiving a
@@ -124,49 +106,6 @@ final class DirectTabletTransport {
             token: payload.token,
             expiresAt: Date(timeIntervalSince1970: payload.updatedAt + 29)
         )
-    }
-
-    /// Bonjour discovery is used only to inspect live direct-TLS tablet advertisements (never carries tokens).
-    static func hasAdvertisedTablet() -> Bool {
-        !discoveredServices.isEmpty
-    }
-
-    private static func startBonjourIfNeeded() {
-        if browser != nil { return }
-        let params = NWParameters.tcp
-        params.includePeerToPeer = true
-        let b = NWBrowser(for: .bonjourWithTXTRecord(type: bonjourType, domain: nil), using: params)
-        b.browseResultsChangedHandler = { results, _ in
-            var parsed: [(name: String, type: String, domain: String, fpPrefix: String?, model: String?)] = []
-            for result in results {
-                guard case .service(let name, let type, let domain, _) = result.endpoint else { continue }
-                var fpPrefix: String?
-                var model: String?
-                if case .bonjour(let txt) = result.metadata {
-                    fpPrefix = txt["fp"]
-                    model = txt["model"]
-                }
-                parsed.append((name, type, domain, fpPrefix, model))
-            }
-            DispatchQueue.main.async {
-                discoveredServices = parsed
-                notifyListeners()
-            }
-        }
-        b.stateUpdateHandler = { state in
-            if case .failed = state {
-                b.cancel()
-                DispatchQueue.main.async { browser = nil }
-            }
-        }
-        browser = b
-        b.start(queue: DispatchQueue.global(qos: .utility))
-    }
-
-    private static func notifyListeners() {
-        for cb in listeners.values {
-            cb([])
-        }
     }
 
     func start(target: DirectTabletTarget) {
