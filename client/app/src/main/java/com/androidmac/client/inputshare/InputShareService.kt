@@ -20,35 +20,28 @@ import android.os.IBinder
 import android.util.Log
 import com.androidmac.client.BuildConfig
 import com.androidmac.client.control.ControlClient
-import com.androidmac.client.security.TrustedMacs
 import com.androidmac.client.security.Identity
+import com.androidmac.client.security.TrustedMacs
 import org.json.JSONObject
 import rikka.shizuku.Shizuku
-import java.io.BufferedReader
-import java.io.BufferedWriter
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
-import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
 import java.security.SecureRandom
-import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import javax.net.ssl.SSLServerSocket
-import javax.net.ssl.SSLSocket
 
 /**
- * Persistent ForegroundService hosting the direct TLS 1.3 input-share endpoint for Mac.
- * Authentication reuses MacTab's existing Identity certificate (pinned by fingerprint) + a 256-bit
- * token exchanged over the already-authenticated MacTab control channel.
- * Privileged input (/dev/uhid, Samsung cursor coordinates, SurfaceControl) is delegated to
- * [InputWorkerService] over Shizuku Binder.
+ * Persistent ForegroundService managing Shizuku worker lifecycle, NSD advertisement, and
+ * authenticated mTLS handoff/recovery to the Mac.
+ *
+ * The Direct TLS 1.3 input server itself runs inside [InputWorkerService] (uid=2000, /system/uid_0)
+ * so Samsung One UI OLAF / Freecess app-cgroup freezes and background CPU throttling can never
+ * stall live mouse/keyboard/touchpad traffic.
  */
 class InputShareService : Service() {
     data class DirectEndpoint(
         val port: Int,
         val fingerprint: String,
+        val serverFingerprint: String,
         val token: String,
         val ready: Boolean,
         val status: String
@@ -60,7 +53,8 @@ class InputShareService : Service() {
         private const val NOTIF_ID = 4301
         private const val PREFERRED_PORT = 19444
         private const val SERVICE_TYPE = "_mactab-tab-input._tcp."
-        private const val TOKEN_TTL_NS = 30_000_000_000L // 30s single-use token
+        private const val TOKEN_TTL_MS = 30_000L // 30s single-use token
+        private const val TOKEN_TTL_NS = TOKEN_TTL_MS * 1_000_000L
 
         const val ACTION_START = "com.androidmac.client.inputshare.START"
         const val ACTION_STOP = "com.androidmac.client.inputshare.STOP"
@@ -68,6 +62,8 @@ class InputShareService : Service() {
         @Volatile var isRunning = false
             private set
         @Volatile var listenPort = 0
+            private set
+        @Volatile var workerFingerprint = ""
             private set
         @Volatile var workerReady = false
             private set
@@ -77,61 +73,43 @@ class InputShareService : Service() {
             private set
         @Volatile var onStateChanged: (() -> Unit)? = null
 
+        @Volatile private var activeWorker: IInputWorker? = null
         private val tokenLock = Any()
-        private var pendingToken: String? = null
-        private var pendingTokenExpiresNs: Long = 0L
+        private var lastTokenExpiresNs: Long = 0L
 
         fun isShizukuAvailable(): Boolean = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
 
         fun hasShizukuPermission(): Boolean =
             isShizukuAvailable() && runCatching { Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED }.getOrDefault(false)
 
-        /** Issues a short-lived (30s) single-use in-memory token. Never persisted to disk. */
+        /** Issues a short-lived (30s) single-use in-memory token registered directly in the Shizuku worker. */
         fun issueEndpoint(forRecovery: Boolean = false): DirectEndpoint? {
-            if (!isRunning || !workerReady || listenPort <= 0) return null
+            val w = activeWorker ?: return null
+            val port = listenPort
+            val serverFp = workerFingerprint
+            if (!isRunning || !workerReady || port <= 0 || serverFp.length != 64) return null
             val raw = ByteArray(32).also { SecureRandom().nextBytes(it) }
             val hex = raw.joinToString("") { "%02x".format(it) }
             synchronized(tokenLock) {
                 // Give a foreground handoff or a previous offer time to complete.
-                if (forRecovery && pendingToken != null &&
-                    pendingTokenExpiresNs - System.nanoTime() > TOKEN_TTL_NS - 7_000_000_000L) return null
-                pendingToken = hex
-                pendingTokenExpiresNs = System.nanoTime() + TOKEN_TTL_NS
+                if (forRecovery && lastTokenExpiresNs - System.nanoTime() > TOKEN_TTL_NS - 7_000_000_000L) return null
+                val ok = runCatching { w.setPendingToken(hex, TOKEN_TTL_MS) }.getOrDefault(false)
+                if (!ok) return null
+                lastTokenExpiresNs = System.nanoTime() + TOKEN_TTL_NS
             }
             return DirectEndpoint(
-                port = listenPort,
+                port = port,
                 fingerprint = Identity.fingerprint,
+                serverFingerprint = serverFp,
                 token = hex,
                 ready = workerReady,
                 status = statusText
             )
         }
 
-        private fun consumeToken(candidate: String): Boolean {
-            if (candidate.length != 64) return false
+        private fun clearPendingTokenRecord() {
             synchronized(tokenLock) {
-                val expected = pendingToken ?: return false
-                if (System.nanoTime() > pendingTokenExpiresNs) {
-                    pendingToken = null
-                    pendingTokenExpiresNs = 0L
-                    return false
-                }
-                val ok = MessageDigest.isEqual(
-                    expected.toByteArray(StandardCharsets.US_ASCII),
-                    candidate.toByteArray(StandardCharsets.US_ASCII)
-                )
-                if (ok) {
-                    pendingToken = null
-                    pendingTokenExpiresNs = 0L
-                }
-                return ok
-            }
-        }
-
-        private fun clearPendingToken() {
-            synchronized(tokenLock) {
-                pendingToken = null
-                pendingTokenExpiresNs = 0L
+                lastTokenExpiresNs = 0L
             }
         }
 
@@ -157,8 +135,6 @@ class InputShareService : Service() {
 
     private var explicitlyStopped = false
     private val clientToken = Binder()
-    private val acceptExec = Executors.newSingleThreadExecutor { r -> Thread(r, "mactab-direct-accept").apply { isDaemon = true } }
-    private val clientExec = Executors.newSingleThreadExecutor { r -> Thread(r, "mactab-direct-client").apply { isDaemon = true } }
     private val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "mactab-direct-worker").apply { isDaemon = true } }
     private val stopped = AtomicBoolean(false)
     private val recoveryExec = Executors.newSingleThreadScheduledExecutor()
@@ -167,22 +143,12 @@ class InputShareService : Service() {
     private var recoveryFailStreak = 0
 
     @Volatile private var worker: IInputWorker? = null
-    @Volatile private var serverSocket: SSLServerSocket? = null
-    @Volatile private var activeSocket: SSLSocket? = null
-    @Volatile private var outgoingQueue: ArrayBlockingQueue<String>? = null
     @Volatile private var rebindAttempted = false
 
     private val nsdLock = Any()
     private var nsdManager: NsdManager? = null
     private var nsdListener: NsdManager.RegistrationListener? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
-
-    // Reused buffers for single client-reader thread dispatchMessage
-    private val tpIds = IntArray(5)
-    private val tpTips = BooleanArray(5)
-    private val tpXs = IntArray(5)
-    private val tpYs = IntArray(5)
-    private val kbReport = ByteArray(8)
 
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(packageName, InputWorkerService::class.java.name))
@@ -195,7 +161,15 @@ class InputShareService : Service() {
     private val workerCallback = object : IInputWorkerCallback.Stub() {
         override fun onEventJson(jsonLine: String?) {
             if (jsonLine.isNullOrEmpty()) return
-            outgoingQueue?.offer(jsonLine)
+            runCatching {
+                val obj = JSONObject(jsonLine)
+                if (obj.optString("type") == "direct_client") {
+                    val connected = obj.optBoolean("connected", false)
+                    val remote = obj.optString("remote", "")
+                    Log.i(TAG, "Worker direct client state: connected=$connected remote=$remote")
+                    setDirectConnected(connected)
+                }
+            }
         }
     }
 
@@ -215,40 +189,60 @@ class InputShareService : Service() {
                             Thread.sleep(250)
                             if (!stopped.get()) bindShizukuWorker()
                         } else {
-                            worker = null
-                            workerReady = false
-                            updateStatus("Shizuku 워커 버전 불일치 ($ver)")
+                            clearWorkerState("Shizuku 워커 버전 불일치 ($ver)")
                         }
                         return@execute
                     }
                     rebindAttempted = false
                     worker = w
+                    activeWorker = w
                     val init = JSONObject(w.initDevices())
-                    workerReady = init.optBoolean("ok")
-                    Log.i(TAG, "Worker bound: reg=$regRaw init=$init")
-                    updateStatus(if (workerReady) "직접 TLS (Shizuku) 준비됨" else "입력 장치 초기화 실패: $init")
+                    val tls = JSONObject(w.startTlsServer(PREFERRED_PORT))
+                    val port = tls.optInt("port", 0)
+                    val serverFp = tls.optString("fingerprint", "")
+                    val ready = init.optBoolean("ok") && tls.optBoolean("ok") && port > 0 && serverFp.length == 64
+                    if (ready) {
+                        listenPort = port
+                        workerFingerprint = serverFp
+                        workerReady = true
+                        registerNsd(port)
+                        if (tls.optBoolean("connected", false)) {
+                            setDirectConnected(true)
+                        }
+                        Log.i(TAG, "Worker bound + Direct TLS ready on :$port (fp=${serverFp.take(16)}…): reg=$regRaw init=$init")
+                        updateStatus("직접 TLS (Shizuku) 준비됨")
+                    } else {
+                        listenPort = 0
+                        workerFingerprint = ""
+                        workerReady = false
+                        Log.w(TAG, "Worker setup incomplete: init=$init tls=$tls")
+                        updateStatus("입력 장치 또는 직접 TLS 초기화 실패")
+                    }
                 } catch (t: Throwable) {
                     Log.e(TAG, "Worker setup failed", t)
-                    worker = null
-                    workerReady = false
-                    updateStatus("Shizuku 워커 연결 오류: ${t.message}")
+                    clearWorkerState("Shizuku 워커 연결 오류: ${t.message}")
                 }
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            worker = null
-            workerReady = false
-            runCatching { activeSocket?.close() }
-            updateStatus("Shizuku 워커 연결 끊김 · 재연결 대기")
+            clearWorkerState("Shizuku 워커 연결 끊김 · 재연결 대기")
+            setDirectConnected(false)
         }
     }
 
-    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+    private fun clearWorkerState(status: String) {
         worker = null
+        activeWorker = null
         workerReady = false
-        runCatching { activeSocket?.close() }
-        updateStatus("Shizuku 중지됨 · 재시작 대기")
+        listenPort = 0
+        workerFingerprint = ""
+        updateStatus(status)
+    }
+
+    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        clearWorkerState("Shizuku 중지됨 · 재시작 대기")
+        setDirectConnected(false)
     }
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
@@ -275,7 +269,6 @@ class InputShareService : Service() {
         Shizuku.addBinderDeadListener(binderDeadListener)
         Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
         bindShizukuWorker()
-        startTlsServer()
         scheduleRecovery(2)
         registerNetworkWatcher()
         return START_STICKY
@@ -289,19 +282,19 @@ class InputShareService : Service() {
         isRunning = false
         workerReady = false
         listenPort = 0
-        clearPendingToken()
+        workerFingerprint = ""
+        clearPendingTokenRecord()
         Shizuku.removeBinderDeadListener(binderDeadListener)
         Shizuku.removeBinderReceivedListener(binderReceivedListener)
         unregisterNetworkWatcher()
         unregisterNsd()
-        runCatching { activeSocket?.close() }
-        runCatching { serverSocket?.close() }
-        runCatching { worker?.releaseAll() }
-        runCatching { worker?.registerClient(null, null) }
+        val w = worker
         worker = null
+        activeWorker = null
+        runCatching { w?.stopTlsServer() }
+        runCatching { w?.releaseAll() }
+        runCatching { w?.registerClient(null, null) }
         runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, explicitlyStopped) }
-        acceptExec.shutdownNow()
-        clientExec.shutdownNow()
         ioExec.shutdownNow()
         updateStatus("중지됨")
         super.onDestroy()
@@ -323,11 +316,11 @@ class InputShareService : Service() {
     }
 
     private fun directNotification(): Notification = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("MacTab 입력 공유 (직접 TLS)")
-            .setContentText(if (directConnected) "Mac과 직접 연결됨" else "Mac의 직접 연결 대기 중")
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setOngoing(true)
-            .build()
+        .setContentTitle("MacTab 입력 공유 (직접 TLS)")
+        .setContentText(if (directConnected) "Mac과 직접 연결됨" else "Mac의 직접 연결 대기 중")
+        .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+        .setOngoing(true)
+        .build()
 
     private fun setDirectConnected(value: Boolean) {
         directConnected = value
@@ -345,7 +338,7 @@ class InputShareService : Service() {
         recoveryTask = recoveryExec.schedule({
             if (directConnected || stopped.get()) return@schedule
             val next = try {
-                if (workerReady) offerRecovery() else {
+                if (workerReady && listenPort > 0 && workerFingerprint.length == 64) offerRecovery() else {
                     refreshWorker()
                     6L
                 }
@@ -361,9 +354,18 @@ class InputShareService : Service() {
         val current = worker
         if (current == null) {
             bindShizukuWorker()
-        } else if (JSONObject(current.initDevices()).optBoolean("ok") && current === worker) {
-            workerReady = true
-            updateStatus("직접 TLS (Shizuku) 준비됨")
+        } else {
+            val initOk = JSONObject(current.initDevices()).optBoolean("ok")
+            val tls = JSONObject(current.startTlsServer(PREFERRED_PORT))
+            val port = tls.optInt("port", 0)
+            val serverFp = tls.optString("fingerprint", "")
+            if (initOk && tls.optBoolean("ok") && port > 0 && serverFp.length == 64 && current === worker) {
+                listenPort = port
+                workerFingerprint = serverFp
+                workerReady = true
+                registerNsd(port)
+                updateStatus("직접 TLS (Shizuku) 준비됨")
+            }
         }
     }
 
@@ -374,8 +376,7 @@ class InputShareService : Service() {
         val fp = prefs.getString("fingerprint", null) ?: return 5
         if (!TrustedMacs(this).contains(fp)) return 15
         synchronized(tokenLock) {
-            if (pendingToken != null && pendingTokenExpiresNs - System.nanoTime() >
-                TOKEN_TTL_NS - 7_000_000_000L) return 2
+            if (lastTokenExpiresNs - System.nanoTime() > TOKEN_TTL_NS - 7_000_000_000L) return 2
         }
         val client = ControlClient()
         recoveryClient = client
@@ -387,7 +388,10 @@ class InputShareService : Service() {
             val ep = issueEndpoint(forRecovery = true) ?: return 2
             client.send(JSONObject().put("type", "inputShareRecovery").put("proto", 2)
                 .put("device", Build.MODEL).put("inputShareDirect", JSONObject()
-                    .put("port", ep.port).put("fingerprint", ep.fingerprint).put("token", ep.token)))
+                    .put("port", ep.port)
+                    .put("fingerprint", ep.fingerprint)
+                    .put("serverFingerprint", ep.serverFingerprint)
+                    .put("token", ep.token)))
             val st = client.read().optString("state")
             if (st == "offered") {
                 recoveryFailStreak = 0
@@ -413,229 +417,10 @@ class InputShareService : Service() {
             .onFailure { updateStatus("Shizuku 바인딩 실패: ${it.message}") }
     }
 
-    private fun startTlsServer() {
-        acceptExec.execute {
-            try {
-                val srv = runCatching { Identity.createServerSocket(PREFERRED_PORT) }
-                    .getOrElse { Identity.createServerSocket(0) }
-                serverSocket = srv
-                listenPort = srv.localPort
-                registerNsd(listenPort)
-                Log.i(TAG, "Direct TLS 1.3 input server listening on :$listenPort (fp=${Identity.fingerprint.take(16)}…)")
-                updateStatus(if (workerReady) "직접 TLS (Shizuku) 준비됨" else "직접 TLS 서버 대기 중 (:$listenPort)")
-
-                while (!stopped.get() && !srv.isClosed) {
-                    val sock = try {
-                        srv.accept() as SSLSocket
-                    } catch (e: Exception) {
-                        if (stopped.get()) break
-                        Log.w(TAG, "accept error: $e")
-                        continue
-                    }
-                    runCatching { activeSocket?.close() }
-                    activeSocket = sock
-                    clientExec.execute { handleClient(sock) }
-                }
-            } catch (t: Throwable) {
-                Log.e(TAG, "TLS server error", t)
-                updateStatus("직접 TLS 서버 오류: ${t.message}")
-            }
-        }
-    }
-
-    private fun enqueueControl(queue: ArrayBlockingQueue<String>, line: String) {
-        if (!queue.offer(line)) {
-            queue.poll()
-            queue.offer(line)
-        }
-    }
-
-    private fun handleClient(sock: SSLSocket) {
-        val queue = ArrayBlockingQueue<String>(128)
-        outgoingQueue = queue
-        var writerThread: Thread? = null
-        try {
-            sock.tcpNoDelay = true
-            sock.soTimeout = 3500
-            sock.startHandshake()
-
-            val reader = BufferedReader(InputStreamReader(sock.inputStream, StandardCharsets.UTF_8))
-            val helloLine = reader.readLine() ?: return
-            val hello = JSONObject(helloLine)
-            val tok = hello.optString("token")
-            if (hello.optString("type") != "hello" ||
-                hello.optInt("protocol") != 1 ||
-                !consumeToken(tok)
-            ) {
-                Log.w(TAG, "Rejected unauthenticated/expired client from ${sock.remoteSocketAddress}")
-                return
-            }
-
-            val writerOpen = AtomicBoolean(true)
-            writerThread = Thread({
-                try {
-                    val out = BufferedWriter(OutputStreamWriter(sock.outputStream, StandardCharsets.UTF_8))
-                    while (writerOpen.get() && !sock.isClosed) {
-                        var line = queue.take()
-                        while (true) {
-                            if (line == "__EOF__") {
-                                out.flush()
-                                return@Thread
-                            }
-                            out.write(line)
-                            out.newLine()
-                            line = queue.poll() ?: break
-                        }
-                        out.flush()
-                    }
-                } catch (_: Exception) {
-                    runCatching { sock.close() }
-                }
-            }, "mactab-direct-writer").apply { isDaemon = true; start() }
-
-            // Wait briefly if worker binding is still finishing
-            var w = worker
-            var waited = 0
-            while (w == null && waited < 3000 && !stopped.get()) {
-                Thread.sleep(50)
-                waited += 50
-                w = worker
-            }
-            if (w == null) {
-                enqueueControl(queue, JSONObject().put("type", "rejected").put("reason", "shizuku_unavailable").toString())
-                Thread.sleep(30)
-                return
-            }
-            if (!JSONObject(w.initDevices()).optBoolean("ok")) return
-            val probe = JSONObject(w.probe())
-            enqueueControl(
-                queue,
-                probe
-                    .put("type", "hello")
-                    .put("protocol", 1)
-                    .put("deviceName", Build.MODEL)
-                    .toString()
-            )
-            setDirectConnected(true)
-            Log.i(TAG, "Direct TLS client authenticated from ${sock.remoteSocketAddress}")
-
-            while (!stopped.get() && !sock.isClosed) {
-                val line = reader.readLine() ?: break
-                if (line.length > 4096) break
-                val m = JSONObject(line)
-                if (!dispatchMessage(w, m, queue)) break
-            }
-        } catch (e: Exception) {
-            Log.i(TAG, "Direct TLS client disconnected: ${e.javaClass.simpleName}: ${e.message}")
-        } finally {
-            if (directConnected) {
-                setDirectConnected(false)
-                runCatching { worker?.releaseAll() }
-            }
-            queue.offer("__EOF__")
-            runCatching { sock.close() }
-            writerThread?.interrupt()
-            if (outgoingQueue === queue) outgoingQueue = null
-            if (activeSocket === sock) activeSocket = null
-        }
-    }
-
-    private fun dispatchMessage(w: IInputWorker, m: JSONObject, queue: ArrayBlockingQueue<String>): Boolean {
-        when (m.optString("type")) {
-            "ping" -> {
-                val received = System.nanoTime()
-                enqueueControl(
-                    queue,
-                    JSONObject()
-                        .put("type", "pong")
-                        .put("id", m.optLong("id"))
-                        .put("receivedNs", received)
-                        .put("sentNs", System.nanoTime())
-                        .toString()
-                )
-                w.heartbeat(m.optLong("epoch", 0L))
-            }
-            "stop" -> {
-                w.releaseAll()
-                return false
-            }
-            "leave" -> {
-                val resp = w.leaveSession(m.optLong("epoch"), m.optBoolean("keepOverlay", false))
-                enqueueControl(queue, resp)
-            }
-            "enter" -> {
-                val resp = w.enterSession(
-                    m.getLong("epoch"),
-                    m.getDouble("x").toFloat(),
-                    m.getDouble("y").toFloat(),
-                    m.optString("edge", ""),
-                    m.optDouble("position", 0.5).toFloat(),
-                    m.optDouble("tilt", 0.0).toFloat()
-                )
-                enqueueControl(queue, resp)
-            }
-            "pointer" -> {
-                w.sendMouse(
-                    m.getLong("epoch"),
-                    m.getLong("seq"),
-                    m.getInt("buttons"),
-                    m.getInt("dx"),
-                    m.getInt("dy"),
-                    m.optBoolean("ack", false)
-                )
-            }
-            "keyboard" -> {
-                val arr = m.getJSONArray("report")
-                if (arr.length() == 8) {
-                    for (i in 0 until 8) kbReport[i] = arr.getInt(i).toByte()
-                    w.sendKeyboard(m.getLong("epoch"), m.getLong("seq"), kbReport, m.optBoolean("ack", false))
-                }
-            }
-            "touchpad" -> {
-                val contacts = m.getJSONArray("c")
-                val n = minOf(5, contacts.length())
-                for (i in 0 until n) {
-                    val item = contacts.getJSONArray(i)
-                    tpIds[i] = item.getInt(0)
-                    tpTips[i] = item.getInt(1) != 0
-                    tpXs[i] = item.getInt(2)
-                    tpYs[i] = item.getInt(3)
-                }
-                w.sendTouchpad(
-                    m.getLong("epoch"),
-                    m.getLong("seq"),
-                    tpIds, tpTips, tpXs, tpYs, n,
-                    m.optInt("t", 0),
-                    m.optInt("b", 0) != 0,
-                    m.optBoolean("ack", false)
-                )
-            }
-            "scroll" -> {
-                w.sendScroll(
-                    m.getLong("epoch"),
-                    m.getLong("seq"),
-                    m.getDouble("x").toFloat(),
-                    m.getDouble("y").toFloat(),
-                    m.optBoolean("ack", false)
-                )
-            }
-            "transition" -> {
-                w.sendTransition(
-                    m.optString("phase", ""),
-                    m.optString("edge", ""),
-                    m.optDouble("position", 0.5).toFloat(),
-                    m.optDouble("progress", 0.0).toFloat(),
-                    m.optDouble("tilt", 0.0).toFloat()
-                )
-            }
-        }
-        return true
-    }
-
     private fun registerNsd(port: Int) {
         synchronized(nsdLock) {
             unregisterNsdLocked()
-            if (stopped.get()) return
+            if (stopped.get() || port <= 0) return
             try {
                 val mgr = getSystemService(Context.NSD_SERVICE) as NsdManager
                 nsdManager = mgr
@@ -643,7 +428,7 @@ class InputShareService : Service() {
                     serviceName = "MacTab-${Build.MODEL}"
                     serviceType = SERVICE_TYPE
                     setPort(port)
-                    setAttribute("fp", Identity.fingerprint.take(16))
+                    setAttribute("fp", workerFingerprint.ifEmpty { Identity.fingerprint }.take(16))
                     setAttribute("model", Build.MODEL)
                 }
                 val listener = object : NsdManager.RegistrationListener {

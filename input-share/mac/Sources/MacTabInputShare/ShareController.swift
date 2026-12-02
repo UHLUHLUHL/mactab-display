@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import InputShareCore
+import os
 
 struct MacScreen {
     let id: CGDirectDisplayID
@@ -186,7 +187,10 @@ final class ShareController {
     private var pointerNearEdge = false
     private let capture = PointerCapture()
     private let transition = EdgeTransition()
+    private let shareLog = Logger(subsystem: "com.androidmac.mactab.inputshare", category: "Share")
     private var edgePush = EdgePush()
+    private var returnEdgePush = EdgePush()
+    private var remoteEnteredAt = 0.0
     private var warpMotion = WarpMotion()
     private var entryPoint: Point?
     private var buttons = 0
@@ -963,8 +967,10 @@ final class ShareController {
         let wasSharing = owner.state != .local
         let exitTabletPoint = tabletPoint
         if wasSharing {
-            NSLog("Input Share returnToMac: reason=%@ exit=%@", reason ?? "explicit", exitDelta != nil ? "edge" : "non-edge")
-            HandoffTrace.write("return epoch=\(owner.epoch) from=\(owner.state) reason=\(reason ?? "explicit") native=\(tabletPoint) seq=\(owner.sequence)")
+            let reasonText = reason ?? "explicit"
+            let exitKind = exitDelta != nil ? "edge" : "non-edge"
+            shareLog.notice("returnToMac epoch=\(self.owner.epoch, privacy: .public) exit=\(exitKind, privacy: .public) reason=\(reasonText, privacy: .public)")
+            HandoffTrace.write("return epoch=\(owner.epoch) from=\(owner.state) reason=\(reasonText) native=\(tabletPoint) seq=\(owner.sequence)")
         }
         let keepOverlay = wasSharing && enabled && exitDelta != nil && tabletOverlay
         if wasSharing {
@@ -986,7 +992,7 @@ final class ShareController {
                 sendTransport(["type":"transition","phase": enabled ? "cancel" : "hide"])
             }
         }
-        edgePush.reset(); entryPoint = nil
+        edgePush.reset(); returnEdgePush.reset(); entryPoint = nil
         if wasSharing && enabled, let exitDelta {
             transition.returned(screen:macScreen,edge:layout.edge,point:restore,direction:exitDelta)
         } else {
@@ -1142,12 +1148,12 @@ final class ShareController {
             activeTransport = connectingTransport
             activeDeviceLabel = selectedDirectTablet?.label ?? selectedDevice?.label ?? selectedPeer?.name
             if let target = selectedDirectTablet {
-                settings.set(target.fingerprint, forKey: "lastDirectTabletFingerprint")
+                settings.set(target.tabletFingerprint, forKey: "lastDirectTabletFingerprint")
                 owner.resume(after: epoch)
                 directConnectedAt = now
                 transportReason = nil
             }
-            NSLog("Input Share transport ready: %@", activeTransport ?? "unknown")
+            shareLog.notice("transport ready: \(self.activeTransport ?? "unknown", privacy: .public)")
             installTap()
             syncWatchdog()
             tabletOverlay = m["edgeOverlay"] as? Bool == true
@@ -1234,6 +1240,8 @@ final class ShareController {
         case "entered":
             if selectedPeer != nil, m["source"] as? String != "mac" { return }
             guard owner.acknowledge(epoch:epoch,now:now) else { return }
+            remoteEnteredAt = now
+            returnEdgePush.reset()
             HandoffTrace.write("entered epoch=\(epoch) native=\(tabletPoint) pending=\(pending.count) focus=\(NSApp.isActive)")
             guard capture.engaged, NSApp.isActive else { returnToMac(reason:"Mac 입력 제어를 확보하지 못해 복귀했습니다"); return }
             capsLock = entryFlags.contains(.maskAlphaShift)
@@ -1644,11 +1652,42 @@ final class ShareController {
         if !frame.button, buttons == 0, keyboard.keys.isEmpty, canUseExitPosition,
            now - lastRemoteButtonReleaseAt > 0.12,
            let delta = frame.singleFingerDelta,
-           let p = layout.exit(at:tabletPoint,delta:delta,mac:macScreen.bounds,width:tabletWidth,height:tabletHeight) {
+           let p = shouldReturnAcrossEdge(delta: delta) {
             returnToMac(reason:"Mac 조작 중 · 화면 끝에서 갤탭으로 이동",point:p,exitDelta:delta); return
         }
         sendInput(["type":"touchpad","c":frame.contacts,"t":frame.scanTime100Us,"b":frame.button ? 1 : 0])
         if let delta = frame.singleFingerDelta, outwardDelta(delta) > 0 { lastInwardSequence = owner.sequence }
+    }
+    private func isAtReturnBoundary() -> Bool {
+        guard tabletWidth > 6, tabletHeight > 6 else { return false }
+        switch layout.edge {
+        case .right: return tabletPoint.x <= 2.5
+        case .left: return tabletPoint.x >= tabletWidth - 3.5
+        case .bottom: return tabletPoint.y <= 2.5
+        case .top: return tabletPoint.y >= tabletHeight - 3.5
+        }
+    }
+    private func shouldReturnAcrossEdge(delta: Point) -> Point? {
+        guard now - remoteEnteredAt >= 0.14 else {
+            returnEdgePush.reset()
+            return nil
+        }
+        let atBoundary = isAtReturnBoundary()
+        guard atBoundary else {
+            returnEdgePush.reset()
+            return nil
+        }
+        let returnOutward = -outwardDelta(delta)
+        let exitPt = layout.exit(at: tabletPoint, delta: delta, mac: macScreen.bounds, width: tabletWidth, height: tabletHeight)
+        guard let exitPt else {
+            _ = returnEdgePush.pushSmooth(outward: returnOutward, atBoundary: true, now: now)
+            return nil
+        }
+        if returnEdgePush.pushSmooth(outward: returnOutward, atBoundary: true, now: now) {
+            returnEdgePush.reset()
+            return exitPt
+        }
+        return nil
     }
     private func handleRemote(_ type:CGEventType,_ e:CGEvent) {
         switch type {
@@ -1661,7 +1700,7 @@ final class ShareController {
             }
             if selectedPeer == nil, !trackpad.physicalButton && buttons == 0 && keyboard.keys.isEmpty && canUseExitPosition,
                now - lastRemoteButtonReleaseAt > 0.12,
-               let p = layout.exit(at:tabletPoint,delta:delta,mac:macScreen.bounds,width:tabletWidth,height:tabletHeight) {
+               let p = shouldReturnAcrossEdge(delta: delta) {
                 returnToMac(reason:"Mac 조작 중 · 화면 끝에서 갤탭으로 이동",point:p,exitDelta:delta); return
             }
             fractionX += delta.x * pointerSpeed; fractionY += delta.y * pointerSpeed

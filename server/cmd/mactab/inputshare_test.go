@@ -14,8 +14,9 @@ import (
 func TestBackgroundHandoffRequiresIdleSelectedTablet(t *testing.T) {
 	m := newInputShareManager(t.TempDir(), nil)
 	fp := strings.Repeat("a", 64)
+	workerFP := strings.Repeat("d", 64)
 	h := session.Hello{PeerFingerprint: fp, Device: "SM-X910", InputShareDirect: &session.InputShareDirectInfo{
-		Port: 19444, Fingerprint: fp, Token: strings.Repeat("b", 64),
+		Port: 19444, Fingerprint: fp, ServerFingerprint: workerFP, Token: strings.Repeat("b", 64),
 	}}
 	remote := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 32000}
 	for _, tc := range []struct {
@@ -48,7 +49,7 @@ func TestBackgroundHandoffRequiresIdleSelectedTablet(t *testing.T) {
 				return
 			}
 			var got directTabletHandoff
-			if err != nil || json.Unmarshal(data, &got) != nil || got.Port != 19444 || got.Fingerprint != fp || got.Token != h.InputShareDirect.Token {
+			if err != nil || json.Unmarshal(data, &got) != nil || got.Port != 19444 || got.Fingerprint != workerFP || got.TabletFingerprint != fp || got.Token != h.InputShareDirect.Token {
 				t.Fatal("invalid recovery handoff")
 			}
 		})

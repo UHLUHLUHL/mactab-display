@@ -1,25 +1,39 @@
 package com.androidmac.client.inputshare;
 
 import android.graphics.PointF;
+import android.os.Build;
 import android.os.IBinder;
 import android.os.Process;
 import android.os.SystemClock;
 import android.util.Log;
 import androidx.annotation.Keep;
+import org.json.JSONArray;
 import org.json.JSONObject;
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.net.ssl.SSLServerSocket;
+import javax.net.ssl.SSLSocket;
 
 /**
  * Shizuku UserService (uid=2000) providing UHID keyboard/mouse/precision-touchpad,
- * Samsung logical cursor coordinates, and SurfaceControl edge overlay over Binder.
+ * Samsung logical cursor coordinates, SurfaceControl edge overlay, and the Direct TLS 1.3
+ * input server (hosted inside /system/uid_0 so Samsung OLAF/Freecess never freezes live input).
  */
 public final class InputWorkerService extends IInputWorker.Stub {
     private static final String TAG = "MacTabInputWorker";
-    public static final int WORKER_VERSION = 5;
+    public static final int WORKER_VERSION = 6;
     private static final int PROTOCOL = 1;
     private static final long LEASE_NS = 1_500_000_000L;
 
@@ -28,6 +42,34 @@ public final class InputWorkerService extends IInputWorker.Stub {
         t.setDaemon(true);
         return t;
     });
+    private final ExecutorService tlsAcceptExec = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "mactab-worker-tls-accept");
+        t.setDaemon(true);
+        return t;
+    });
+    private final ExecutorService tlsClientExec = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "mactab-worker-tls-client");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private final Object tlsLock = new Object();
+    private final Object tokenLock = new Object();
+    private WorkerTlsIdentity tlsIdentity;
+    private volatile SSLServerSocket tlsServerSocket;
+    private volatile SSLSocket activeTlsSocket;
+    private volatile ArrayBlockingQueue<String> directOutgoingQueue;
+    private volatile boolean directClientConnected;
+    private volatile int tlsListenPort;
+    private String pendingToken;
+    private long pendingTokenExpiresNs;
+
+    // Reused arrays on single tlsClientExec reader thread (zero hot-path allocations)
+    private final int[] directTpIds = new int[5];
+    private final boolean[] directTpTips = new boolean[5];
+    private final int[] directTpXs = new int[5];
+    private final int[] directTpYs = new int[5];
+    private final byte[] directKbReport = new byte[8];
 
     private AndroidInput android;
     private String androidError;
@@ -90,6 +132,7 @@ public final class InputWorkerService extends IInputWorker.Stub {
             deathRecipient = null;
             if (token != null) {
                 deathRecipient = () -> {
+                    stopTlsServer();
                     synchronized (InputWorkerService.this) {
                         releaseLocked();
                         hideOverlayLocked();
@@ -103,7 +146,9 @@ public final class InputWorkerService extends IInputWorker.Stub {
                 };
                 token.linkToDeath(deathRecipient, 0);
             } else if (cb == null) {
-                stopSamplerLocked();
+                if (directOutgoingQueue == null) {
+                    stopSamplerLocked();
+                }
             }
             j.put("ok", true);
             j.put("workerVersion", WORKER_VERSION);
@@ -226,15 +271,18 @@ public final class InputWorkerService extends IInputWorker.Stub {
             epoch = wantedEpoch;
             lastSeq = 0;
             if (android.locked()) {
+                Log.w(TAG, "enterSession rejected epoch=" + epoch + " reason=tablet_locked");
                 return stateLocked("rejected").put("reason", "tablet_locked").toString();
             }
             dimensions = android.display();
             cachedLocked = false;
             lastDisplayCheckNs = System.nanoTime();
             if (!Float.isFinite(x) || !Float.isFinite(y) || x < 0 || x >= dimensions[0] || y < 0 || y >= dimensions[1]) {
+                Log.w(TAG, "enterSession rejected epoch=" + epoch + " reason=entry_outside_display pos=(" + x + "," + y + ")");
                 return stateLocked("rejected").put("reason", "entry_outside_display").toString();
             }
             if (!seekLocked(x, y)) {
+                Log.w(TAG, "enterSession rejected epoch=" + epoch + " reason=cursor_alignment_failed target=(" + x + "," + y + ")");
                 return stateLocked("rejected").put("reason", "cursor_alignment_failed").toString();
             }
             active = true;
@@ -455,8 +503,325 @@ public final class InputWorkerService extends IInputWorker.Stub {
     }
 
     @Override
+    public String startTlsServer(int preferredPort) {
+        JSONObject j = new JSONObject();
+        try {
+            synchronized (tlsLock) {
+                if (tlsIdentity == null) {
+                    tlsIdentity = new WorkerTlsIdentity();
+                }
+                if (tlsServerSocket == null || tlsServerSocket.isClosed()) {
+                    SSLServerSocket srv;
+                    try {
+                        srv = tlsIdentity.createServerSocket(preferredPort);
+                    } catch (Exception ignored) {
+                        srv = tlsIdentity.createServerSocket(0);
+                    }
+                    tlsServerSocket = srv;
+                    tlsListenPort = srv.getLocalPort();
+                    Log.i(TAG, "Worker Direct TLS 1.3 server listening on :" + tlsListenPort
+                            + " (fp=" + tlsIdentity.getFingerprint().substring(0, 16) + "…)");
+                    final SSLServerSocket serverRef = srv;
+                    tlsAcceptExec.execute(() -> acceptTlsLoop(serverRef));
+                }
+                j.put("ok", true);
+                j.put("port", tlsListenPort);
+                j.put("fingerprint", tlsIdentity.getFingerprint());
+                j.put("connected", directClientConnected);
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "startTlsServer failed", t);
+            try { j.put("ok", false); j.put("error", unwrap(t)); } catch (Exception ignored) {}
+        }
+        return j.toString();
+    }
+
+    @Override
+    public boolean setPendingToken(String token, long ttlMs) {
+        if (token == null || token.length() != 64 || ttlMs <= 0) return false;
+        synchronized (tokenLock) {
+            pendingToken = token;
+            pendingTokenExpiresNs = System.nanoTime() + ttlMs * 1_000_000L;
+        }
+        return true;
+    }
+
+    @Override
+    public void stopTlsServer() {
+        synchronized (tokenLock) {
+            pendingToken = null;
+            pendingTokenExpiresNs = 0L;
+        }
+        synchronized (tlsLock) {
+            SSLServerSocket srv = tlsServerSocket;
+            tlsServerSocket = null;
+            tlsListenPort = 0;
+            if (srv != null) {
+                try { srv.close(); } catch (Exception ignored) {}
+            }
+            SSLSocket activeSock = activeTlsSocket;
+            activeTlsSocket = null;
+            if (activeSock != null) {
+                try { activeSock.close(); } catch (Exception ignored) {}
+            }
+            directClientConnected = false;
+        }
+    }
+
+    private boolean consumeToken(String candidate) {
+        if (candidate == null || candidate.length() != 64) return false;
+        synchronized (tokenLock) {
+            if (pendingToken == null) return false;
+            if (System.nanoTime() > pendingTokenExpiresNs) {
+                pendingToken = null;
+                pendingTokenExpiresNs = 0L;
+                return false;
+            }
+            boolean ok = MessageDigest.isEqual(
+                    pendingToken.getBytes(StandardCharsets.US_ASCII),
+                    candidate.getBytes(StandardCharsets.US_ASCII)
+            );
+            if (ok) {
+                pendingToken = null;
+                pendingTokenExpiresNs = 0L;
+            }
+            return ok;
+        }
+    }
+
+    private void acceptTlsLoop(SSLServerSocket srv) {
+        while (!srv.isClosed() && srv == tlsServerSocket) {
+            final SSLSocket sock;
+            try {
+                sock = (SSLSocket) srv.accept();
+            } catch (Exception e) {
+                if (srv.isClosed() || srv != tlsServerSocket) break;
+                Log.w(TAG, "Worker TLS accept error: " + e.getMessage());
+                continue;
+            }
+            SSLSocket prev = activeTlsSocket;
+            activeTlsSocket = sock;
+            if (prev != null) {
+                try { prev.close(); } catch (Exception ignored) {}
+            }
+            tlsClientExec.execute(() -> handleTlsClient(sock));
+        }
+    }
+
+    private static void enqueueControl(ArrayBlockingQueue<String> queue, String line) {
+        if (!queue.offer(line)) {
+            queue.poll();
+            queue.offer(line);
+        }
+    }
+
+    private void handleTlsClient(SSLSocket sock) {
+        final ArrayBlockingQueue<String> queue = new ArrayBlockingQueue<>(128);
+        directOutgoingQueue = queue;
+        final AtomicBoolean writerOpen = new AtomicBoolean(true);
+        Thread writerThread = null;
+        boolean authenticated = false;
+        try {
+            sock.setTcpNoDelay(true);
+            sock.setSoTimeout(3500);
+            sock.startHandshake();
+
+            BufferedReader reader = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
+            String helloLine = reader.readLine();
+            if (helloLine == null || helloLine.length() > 4096) return;
+            JSONObject hello = new JSONObject(helloLine);
+            if (!"hello".equals(hello.optString("type"))
+                    || hello.optInt("protocol") != PROTOCOL
+                    || !consumeToken(hello.optString("token"))) {
+                Log.w(TAG, "Worker rejected unauthenticated/expired TLS client from " + sock.getRemoteSocketAddress());
+                return;
+            }
+
+            writerThread = new Thread(() -> {
+                try {
+                    BufferedWriter out = new BufferedWriter(new OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8));
+                    while (writerOpen.get() && !sock.isClosed()) {
+                        String line = queue.take();
+                        while (true) {
+                            if ("__EOF__".equals(line)) {
+                                out.flush();
+                                return;
+                            }
+                            out.write(line);
+                            out.newLine();
+                            line = queue.poll();
+                            if (line == null) break;
+                        }
+                        out.flush();
+                    }
+                } catch (Exception ignored) {
+                    try { sock.close(); } catch (Exception ignored2) {}
+                }
+            }, "mactab-worker-tls-writer");
+            writerThread.setDaemon(true);
+            writerThread.start();
+
+            JSONObject init = new JSONObject(initDevices());
+            if (!init.optBoolean("ok")) {
+                Log.w(TAG, "Worker initDevices failed during TLS connect: " + init);
+                return;
+            }
+            JSONObject probeObj = new JSONObject(probe());
+            enqueueControl(queue, probeObj
+                    .put("type", "hello")
+                    .put("protocol", PROTOCOL)
+                    .put("deviceName", Build.MODEL)
+                    .toString());
+
+            authenticated = true;
+            directClientConnected = true;
+            String remote = String.valueOf(sock.getRemoteSocketAddress());
+            Log.i(TAG, "Worker Direct TLS client authenticated from " + remote);
+            notifyDirectClientState(true, remote);
+
+            String line;
+            while (!sock.isClosed() && (line = reader.readLine()) != null) {
+                if (line.length() > 4096) break;
+                JSONObject m = new JSONObject(line);
+                if (!dispatchDirectMessage(m, queue)) break;
+            }
+        } catch (Exception e) {
+            Log.i(TAG, "Worker Direct TLS client disconnected: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+        } finally {
+            writerOpen.set(false);
+            queue.offer("__EOF__");
+            try { sock.close(); } catch (Exception ignored) {}
+            if (writerThread != null) writerThread.interrupt();
+            boolean wasActiveSock = (activeTlsSocket == sock);
+            if (directOutgoingQueue == queue) directOutgoingQueue = null;
+            if (wasActiveSock) {
+                activeTlsSocket = null;
+                if (authenticated) {
+                    directClientConnected = false;
+                    synchronized (this) {
+                        releaseLocked();
+                        hideOverlayLocked();
+                        scheduleSampleLocked(1500);
+                    }
+                    notifyDirectClientState(false, "");
+                }
+            }
+        }
+    }
+
+    private boolean dispatchDirectMessage(JSONObject m, ArrayBlockingQueue<String> queue) throws Exception {
+        String type = m.optString("type");
+        switch (type) {
+            case "ping": {
+                long received = System.nanoTime();
+                enqueueControl(queue, new JSONObject()
+                        .put("type", "pong")
+                        .put("id", m.optLong("id"))
+                        .put("receivedNs", received)
+                        .put("sentNs", System.nanoTime())
+                        .toString());
+                heartbeat(m.optLong("epoch", 0L));
+                return true;
+            }
+            case "pointer":
+                sendMouse(
+                        m.getLong("epoch"),
+                        m.getLong("seq"),
+                        m.getInt("buttons"),
+                        m.getInt("dx"),
+                        m.getInt("dy"),
+                        m.optBoolean("ack", false)
+                );
+                return true;
+            case "touchpad": {
+                JSONArray contacts = m.getJSONArray("c");
+                int n = Math.min(5, contacts.length());
+                for (int i = 0; i < n; i++) {
+                    JSONArray item = contacts.getJSONArray(i);
+                    directTpIds[i] = item.getInt(0);
+                    directTpTips[i] = item.getInt(1) != 0;
+                    directTpXs[i] = item.getInt(2);
+                    directTpYs[i] = item.getInt(3);
+                }
+                sendTouchpad(
+                        m.getLong("epoch"),
+                        m.getLong("seq"),
+                        directTpIds, directTpTips, directTpXs, directTpYs, n,
+                        m.optInt("t", 0),
+                        m.optInt("b", 0) != 0,
+                        m.optBoolean("ack", false)
+                );
+                return true;
+            }
+            case "keyboard": {
+                JSONArray arr = m.getJSONArray("report");
+                if (arr.length() == 8) {
+                    for (int i = 0; i < 8; i++) directKbReport[i] = (byte) arr.getInt(i);
+                    sendKeyboard(m.getLong("epoch"), m.getLong("seq"), directKbReport, m.optBoolean("ack", false));
+                }
+                return true;
+            }
+            case "scroll":
+                sendScroll(
+                        m.getLong("epoch"),
+                        m.getLong("seq"),
+                        (float) m.getDouble("x"),
+                        (float) m.getDouble("y"),
+                        m.optBoolean("ack", false)
+                );
+                return true;
+            case "transition":
+                sendTransition(
+                        m.optString("phase", ""),
+                        m.optString("edge", ""),
+                        (float) m.optDouble("position", 0.5),
+                        (float) m.optDouble("progress", 0.0),
+                        (float) m.optDouble("tilt", 0.0)
+                );
+                return true;
+            case "enter": {
+                String resp = enterSession(
+                        m.getLong("epoch"),
+                        (float) m.getDouble("x"),
+                        (float) m.getDouble("y"),
+                        m.optString("edge", ""),
+                        (float) m.optDouble("position", 0.5),
+                        (float) m.optDouble("tilt", 0.0)
+                );
+                enqueueControl(queue, resp);
+                return true;
+            }
+            case "leave": {
+                String resp = leaveSession(m.optLong("epoch"), m.optBoolean("keepOverlay", false));
+                enqueueControl(queue, resp);
+                return true;
+            }
+            case "stop":
+                releaseAll();
+                return false;
+            default:
+                return true;
+        }
+    }
+
+    private void notifyDirectClientState(boolean connected, String remote) {
+        IInputWorkerCallback cb = callback;
+        if (cb == null) return;
+        try {
+            cb.onEventJson(new JSONObject()
+                    .put("type", "direct_client")
+                    .put("connected", connected)
+                    .put("remote", remote)
+                    .toString());
+        } catch (Exception ignored) {}
+    }
+
+    @Override
     public synchronized void destroy() {
         Log.i(TAG, "destroy() called");
+        stopTlsServer();
+        tlsAcceptExec.shutdownNow();
+        tlsClientExec.shutdownNow();
         stopSamplerLocked();
         timer.shutdownNow();
         releaseLocked();
@@ -521,7 +886,7 @@ public final class InputWorkerService extends IInputWorker.Stub {
     }
 
     private void scheduleSampleLocked(int ms) {
-        if (timer.isShutdown() || callback == null) return;
+        if (timer.isShutdown() || (callback == null && directOutgoingQueue == null)) return;
         stopSamplerLocked();
         sampleFuture = timer.schedule(() -> {
             final AndroidInput inputRef;
@@ -530,7 +895,7 @@ public final class InputWorkerService extends IInputWorker.Stub {
             final int[] prevDims;
             final boolean prevLocked;
             synchronized (InputWorkerService.this) {
-                if (callback == null || android == null) return;
+                if ((callback == null && directOutgoingQueue == null) || android == null) return;
                 inputRef = android;
                 isActiveSnapshot = active;
                 long nowBefore = System.nanoTime();
@@ -555,7 +920,7 @@ public final class InputWorkerService extends IInputWorker.Stub {
             }
 
             synchronized (InputWorkerService.this) {
-                if (callback == null || android == null) return;
+                if ((callback == null && directOutgoingQueue == null) || android == null) return;
                 long now = System.nanoTime();
                 if (ipcError != null) {
                     sampleErrorStreak++;
@@ -639,9 +1004,20 @@ public final class InputWorkerService extends IInputWorker.Stub {
     }
 
     private void emitEvent(JSONObject obj) {
+        String line = obj.toString();
+        ArrayBlockingQueue<String> q = directOutgoingQueue;
+        if (q != null) {
+            String type = obj.optString("type");
+            if ("revoked".equals(type) || "overlay_unavailable".equals(type)) {
+                enqueueControl(q, line);
+            } else {
+                q.offer(line);
+            }
+            return;
+        }
         IInputWorkerCallback cb = callback;
         if (cb != null) {
-            try { cb.onEventJson(obj.toString()); } catch (Exception ignored) {}
+            try { cb.onEventJson(line); } catch (Exception ignored) {}
         }
     }
 

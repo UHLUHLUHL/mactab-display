@@ -188,12 +188,13 @@ class InputShareActivity : AppCompatActivity() {
         if (!InputShareService.hasShizukuPermission()) return null
         InputShareService.start(this)
         repeat(50) {
-            if (InputShareService.isRunning && InputShareService.listenPort > 0 && InputShareService.workerReady) {
-                return InputShareService.issueEndpoint()
+            if (InputShareService.isRunning && InputShareService.listenPort > 0 &&
+                InputShareService.workerReady && InputShareService.workerFingerprint.length == 64) {
+                return withContext(Dispatchers.IO) { InputShareService.issueEndpoint() }
             }
             delay(60)
         }
-        return InputShareService.issueEndpoint()
+        return withContext(Dispatchers.IO) { InputShareService.issueEndpoint() }
     }
 
     private fun connect(initialAction: String) {
@@ -270,6 +271,7 @@ class InputShareActivity : AppCompatActivity() {
     private fun directJson(ep: InputShareService.DirectEndpoint): JSONObject = JSONObject()
         .put("port", ep.port)
         .put("fingerprint", ep.fingerprint)
+        .put("serverFingerprint", ep.serverFingerprint)
         .put("token", ep.token)
 
     private fun helloJson(tabNonce: ByteArray, pairRequest: Boolean, action: String, includeDirect: Boolean = false): JSONObject {

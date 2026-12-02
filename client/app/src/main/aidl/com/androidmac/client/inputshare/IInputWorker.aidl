@@ -20,4 +20,8 @@ interface IInputWorker {
     oneway void sendScroll(long epoch, long seq, float h, float v, boolean ack) = 11;
 
     String releaseAll() = 12;
+
+    String startTlsServer(int preferredPort) = 13;
+    boolean setPendingToken(String token, long ttlMs) = 14;
+    void stopTlsServer() = 15;
 }

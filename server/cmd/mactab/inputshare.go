@@ -20,12 +20,13 @@ import (
 )
 
 type directTabletHandoff struct {
-	Host        string  `json:"host"`
-	Port        int     `json:"port"`
-	Fingerprint string  `json:"fingerprint"`
-	Token       string  `json:"token"`
-	Model       string  `json:"model"`
-	UpdatedAt   float64 `json:"updatedAt"`
+	Host              string  `json:"host"`
+	Port              int     `json:"port"`
+	Fingerprint       string  `json:"fingerprint"`
+	TabletFingerprint string  `json:"tabletFingerprint,omitempty"`
+	Token             string  `json:"token"`
+	Model             string  `json:"model"`
+	UpdatedAt         float64 `json:"updatedAt"`
 }
 
 type inputShareStatus struct {
@@ -361,19 +362,39 @@ func (m *inputShareManager) handleRemote(ctx context.Context, h session.Hello, r
 	}
 }
 
+func isHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *inputShareManager) storeEndpoint(h session.Hello, remote net.Addr, path string) bool {
 	info := h.InputShareDirect
 	if info == nil || remote == nil || info.Port <= 0 || info.Port > 65535 ||
 		len(info.Fingerprint) != 64 || info.Fingerprint != h.PeerFingerprint || len(info.Token) != 64 {
 		return false
 	}
+	transportFP := info.Fingerprint
+	if info.ServerFingerprint != "" {
+		if !isHex64(info.ServerFingerprint) {
+			return false
+		}
+		transportFP = strings.ToLower(info.ServerFingerprint)
+	}
 	host, _, err := net.SplitHostPort(remote.String())
 	if err != nil || host == "" {
 		return false
 	}
 	if err := m.writeDirectHandoff(directTabletHandoff{
-		Host: host, Port: info.Port, Fingerprint: info.Fingerprint, Token: info.Token,
-		Model: h.Device, UpdatedAt: float64(time.Now().UnixNano()) / 1e9,
+		Host: host, Port: info.Port, Fingerprint: transportFP, TabletFingerprint: h.PeerFingerprint,
+		Token: info.Token, Model: h.Device, UpdatedAt: float64(time.Now().UnixNano()) / 1e9,
 	}, path); err != nil {
 		log.Printf("inputshare: write direct handoff failed: %v", err)
 		return false

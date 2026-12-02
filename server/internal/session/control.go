@@ -23,9 +23,10 @@ import (
 // (hosted by the Android client with Shizuku Binder worker) over the already-authenticated
 // MacTab control channel.
 type InputShareDirectInfo struct {
-	Port        int    `json:"port"`
-	Fingerprint string `json:"fingerprint"`
-	Token       string `json:"token"`
+	Port              int    `json:"port"`
+	Fingerprint       string `json:"fingerprint"`
+	ServerFingerprint string `json:"serverFingerprint,omitempty"`
+	Token             string `json:"token"`
 }
 
 // Hello is the tablet's first control message (6.2). Unknown fields are

@@ -10,7 +10,10 @@ struct DirectTabletTarget: Equatable, Hashable {
     let host: String?
     let port: UInt16
     let bonjourName: String?
+    /// SHA-256 fingerprint of the TLS server certificate to pin (hosted by Shizuku InputWorkerService).
     let fingerprint: String
+    /// Persistent paired tablet identity fingerprint (AndroidKeyStore) used for recovery matching.
+    let tabletFingerprint: String
     /// Short-lived (30s TTL) single-use token issued by the tablet over the authenticated MacTab
     /// control channel. Held strictly in memory and never persisted to disk or Keychain.
     let token: String
@@ -57,6 +60,7 @@ final class DirectTabletTransport {
         let host: String
         let port: Int
         let fingerprint: String
+        let tabletFingerprint: String?
         let token: String
         let model: String
         let updatedAt: Double
@@ -106,15 +110,17 @@ final class DirectTabletTransport {
             return nil
         }
         let fp = payload.fingerprint.lowercased()
+        let tabFP = (payload.tabletFingerprint?.count == 64 ? payload.tabletFingerprint! : fp).lowercased()
         let model = payload.model.isEmpty ? "Galaxy Tab" : payload.model
         let port = UInt16(payload.port)
         return DirectTabletTarget(
-            id: "direct:\(fp)",
+            id: "direct:\(tabFP)",
             model: model,
             host: payload.host,
             port: port,
             bonjourName: nil,
             fingerprint: fp,
+            tabletFingerprint: tabFP,
             token: payload.token,
             expiresAt: Date(timeIntervalSince1970: payload.updatedAt + 29)
         )
