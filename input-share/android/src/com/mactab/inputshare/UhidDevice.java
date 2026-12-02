@@ -86,8 +86,17 @@ final class UhidDevice implements AutoCloseable {
         eventThread.start();
     }
 
-    void touchpad(int[] ids, boolean[] tips, int[] xs, int[] ys, int count, int scanTime100Us, boolean button) throws Exception {
-        ByteBuffer b = ByteBuffer.allocate(30).order(ByteOrder.LITTLE_ENDIAN);
+    // All input reports share this packet under the device monitor. Kernel replies use their own buffers.
+    private final ByteBuffer packet = ByteBuffer.allocate(36).order(ByteOrder.LITTLE_ENDIAN);
+
+    private ByteBuffer beginInput(int length) {
+        packet.clear();
+        packet.putInt(12).putShort((short) length); // UHID_INPUT2 on little-endian Android
+        return packet;
+    }
+
+    synchronized void touchpad(int[] ids, boolean[] tips, int[] xs, int[] ys, int count, int scanTime100Us, boolean button) throws Exception {
+        ByteBuffer b = beginInput(30);
         b.put((byte) 1); // Report ID 1
         for (int i = 0; i < 5; i++) {
             if (i < count) {
@@ -102,7 +111,7 @@ final class UhidDevice implements AutoCloseable {
         b.putShort((short) (scanTime100Us & 0xffff));
         b.put((byte) Math.max(0, Math.min(5, count)));
         b.put((byte) (button ? 1 : 0));
-        input(b.array());
+        write(b.array(), b.position());
     }
 
     private static byte[] buildTouchpadDescriptor() {
@@ -117,24 +126,34 @@ final class UhidDevice implements AutoCloseable {
     }
 
     synchronized void input(byte[] report) throws Exception {
-        ByteBuffer b = ByteBuffer.allocate(6 + report.length).order(ByteOrder.nativeOrder());
-        b.putInt(12).putShort((short) report.length).put(report); // UHID_INPUT2
-        write(b.array());
+        ByteBuffer b = beginInput(report.length);
+        b.put(report);
+        write(b.array(), b.position());
     }
 
-    void mouse(int buttons, int dx, int dy) throws Exception {
+    synchronized void mouse(int buttons, int dx, int dy) throws Exception {
         if (Math.abs((long) dx) > 32767 || Math.abs((long) dy) > 32767) throw new IllegalArgumentException("mouse delta too large");
-        input(ByteBuffer.allocate(7).order(ByteOrder.LITTLE_ENDIAN).put((byte) buttons)
-                .putShort((short) dx).putShort((short) dy).put((byte) 0).put((byte) 0).array());
+        ByteBuffer b = beginInput(7);
+        b.put((byte) buttons).putShort((short) dx).putShort((short) dy).put((byte) 0).put((byte) 0);
+        write(b.array(), b.position());
     }
 
-    private void write(byte[] bytes) throws Exception {
-        if (fd == null) throw new IllegalStateException("UHID is closed");
-        if (Os.write(fd, bytes, 0, bytes.length) != bytes.length) throw new IllegalStateException("short UHID write");
+    private void write(byte[] bytes) throws Exception { write(bytes, bytes.length); }
+
+    private synchronized void write(byte[] bytes, int length) throws Exception {
+        FileDescriptor f = fd;
+        if (f == null) throw new IllegalStateException("UHID is closed");
+        if (Os.write(f, bytes, 0, length) != length) throw new IllegalStateException("short UHID write");
     }
 
     @Override public synchronized void close() {
-        if (fd != null) { try { Os.close(fd); } catch (Exception ignored) {} fd = null; }
+        FileDescriptor f = fd;
+        if (f != null) {
+            // Send UHID_DESTROY (little-endian uint32 = 1) so the kernel tears down the virtual device immediately.
+            try { Os.write(f, new byte[]{1, 0, 0, 0}, 0, 4); } catch (Exception ignored) {}
+            try { Os.close(f); } catch (Exception ignored) {}
+            fd = null;
+        }
     }
 
     private static byte[] hex(String s) {

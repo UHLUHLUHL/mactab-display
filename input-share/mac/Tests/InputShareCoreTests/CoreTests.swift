@@ -35,13 +35,21 @@ final class CoreTests {
         let new = o.enter(now:0.02)
         checkFalse(o.acknowledge(epoch:old,now:0.03))
         checkTrue(o.acknowledge(epoch:new,now:0.04))
-        checkFalse(o.timedOut(now:0.3)); checkTrue(o.timedOut(now:0.4))
-        o.leave(now:0.4); checkFalse(o.acknowledge(epoch:new,now:0.5))
+        checkFalse(o.timedOut(now:1.4)); checkTrue(o.timedOut(now:1.6))
+        o.leave(now:1.6); checkFalse(o.acknowledge(epoch:new,now:1.7))
     }
     func testEntryDeadlineAndSequenceReset() {
         var o = Ownership(); _ = o.enter(now:1)
         checkTrue(o.timedOut(now:1.3)); checkFalse(o.acknowledge(epoch:o.epoch,now:1.3)); checkEqual(o.nextSequence(),1)
         _ = o.enter(now:2); checkEqual(o.nextSequence(),1)
+        o.tabletRequestSent(now: 2.14)
+        checkTrue(o.acknowledge(epoch: o.epoch, now: 2.255))
+        _ = o.enter(now: 3)
+        o.tabletRequestSent(now: 3.2)
+        checkTrue(o.timedOut(now: 3.401))
+        _ = o.enter(now: 4)
+        o.tabletRequestSent(now: 4.26)
+        checkTrue(o.timedOut(now: 4.26))
     }
     func testKeyboardChordsReleaseAndRollover() {
         var k = KeyboardState(); k.modifiers = 3
@@ -104,6 +112,103 @@ final class CoreTests {
         checkEqual(p.progress, 0)
         checkTrue(p.pushSmooth(outward:5.0,atBoundary:true,now:0.90)) // immediate dual-monitor style crossing
     }
+
+    func testEdgeSendFastCommitShowsAcceptCrestAndSmoothRetract() {
+        var s = EdgeSendState()
+        let initial = s.beginOrUpdateSending(pos: 420, progress: 1.0, tilt: 0.25, directionMagnitude: 14.0)
+        checkTrue(initial.depth >= 14.0 && initial.depth <= 16.0)
+        checkTrue(initial.halfSpan >= 76.0)
+        checkTrue(initial.coreAlpha >= 0.88)
+        checkTrue(initial.chevronAlpha >= 0.80)
+        checkEqual(initial.tailBulge, 0)
+
+        // Commit on the same frame; 45ms hitch clamped to 20ms must still enter Phase A flash & chevron.
+        s.finishSending()
+        let firstTick = s.step(dt: 0.045)
+        checkFalse(firstTick.finished)
+        checkTrue(firstTick.chevronAlpha > 0.5)
+
+        var maxChevronAlpha = firstTick.chevronAlpha
+        var minChevronOffset = firstTick.chevronOffset
+        var frames = [firstTick]
+        for _ in 0..<28 {
+            let f = s.step(dt: 0.012)
+            frames.append(f)
+            maxChevronAlpha = max(maxChevronAlpha, f.chevronAlpha)
+            minChevronOffset = min(minChevronOffset, f.chevronOffset)
+            if f.finished { break }
+        }
+        checkTrue(maxChevronAlpha > 0.8)
+        checkTrue(minChevronOffset < 0) // Outward chevron exits past the bezel edge
+        checkTrue(frames.last?.finished == true)
+
+        // Half-span must zip-close monotonically during Phase B (after 36ms) without expanding back.
+        if let zipStart = frames.firstIndex(where: { $0.chevronOffset < 4.5 }) {
+            var prevSpan = frames[zipStart].halfSpan
+            for f in frames[(zipStart + 1)...] where !f.finished {
+                checkTrue(f.halfSpan <= prevSpan + 0.001)
+                prevSpan = f.halfSpan
+            }
+        }
+    }
+
+    func testEdgeSendContinuityAcrossSlowCancelAndReturnTail() {
+        // 1. Slow push -> finishSending: first step must stay continuous with last sending frame.
+        var slow = EdgeSendState()
+        _ = slow.beginOrUpdateSending(pos: 360, progress: 0.3, tilt: 0.4, directionMagnitude: 2.0)
+        _ = slow.step(dt: 0.016)
+        _ = slow.beginOrUpdateSending(pos: 362, progress: 0.7, tilt: 0.45, directionMagnitude: 2.0)
+        _ = slow.step(dt: 0.016)
+        _ = slow.beginOrUpdateSending(pos: 365, progress: 1.0, tilt: 0.5, directionMagnitude: 2.0)
+        let beforeRelease = slow.step(dt: 0.016)
+        slow.finishSending()
+        let releaseFirst = slow.step(dt: 0.001)
+        checkTrue(abs(releaseFirst.depth - beforeRelease.depth) < 0.8)
+        checkTrue(abs(releaseFirst.halfSpan - beforeRelease.halfSpan) < 2.0)
+        checkTrue(abs(releaseFirst.coreAlpha - beforeRelease.coreAlpha) < 0.06)
+
+        // 2. Partial push -> cancelSending: decays smoothly to zero over 110ms.
+        var cancel = EdgeSendState()
+        _ = cancel.beginOrUpdateSending(pos: 200, progress: 0.6, tilt: -0.2, directionMagnitude: 4.0)
+        let preCancel = cancel.step(dt: 0.020)
+        let atCancel = cancel.cancelSending()
+        checkTrue(abs(atCancel.depth - preCancel.depth) < 0.001)
+        var lastCancel = atCancel
+        for _ in 0..<24 {
+            lastCancel = cancel.step(dt: 0.010)
+            if lastCancel.finished { break }
+        }
+        checkTrue(lastCancel.finished)
+        checkEqual(lastCancel.depth, 0)
+
+        // 3. Re-entry on top of a return-emerge tail consumes tail once and collapses it smoothly.
+        var tail = EdgeSendState()
+        tail.seedFromReceive(along: 300, halfSpan: 104, bulge: 18.9, skew: 0, bodyAlpha: 0.78)
+        let reenter = tail.beginOrUpdateSending(pos: 304, progress: 1.0, tilt: 0.15, directionMagnitude: 12.0)
+        checkEqual(reenter.tailBulge, 18.9)
+        checkTrue(reenter.depth >= 14.0)
+        let afterTail = tail.step(dt: 0.016)
+        checkLess(afterTail.tailBulge, reenter.tailBulge)
+        // Subsequent sending update must not re-seed the old tail.
+        let repeatSend = tail.beginOrUpdateSending(pos: 306, progress: 1.0, tilt: 0.15, directionMagnitude: 12.0)
+        checkLess(repeatSend.tailBulge, 18.9)
+        tail.finishSending()
+        var lastTail = repeatSend
+        for _ in 0..<35 {
+            lastTail = tail.step(dt: 0.012)
+            if lastTail.finished { break }
+        }
+        checkTrue(lastTail.finished)
+    }
+
+    func testWarpMotionExpirationAndReset() {
+        var w = WarpMotion()
+        w.record(from: Point(0, 500), to: Point(500, 500), now: 10.0)
+        checkEqual(w.filter(Point(480, 0), now: 10.20), Point(480, 0)) // expired after 150ms TTL
+        w.record(from: Point(0, 500), to: Point(500, 500), now: 20.0)
+        w.reset()
+        checkEqual(w.filter(Point(480, 0), now: 20.02), Point(480, 0))
+    }
 }
 
 private func check(_ ok: Bool, _ message: String, file: StaticString, line: UInt) {
@@ -130,6 +235,9 @@ enum CoreChecks {
         t.testWarpDisplacementNeverBecomesRemoteMotionOrReturnIntent()
         t.testSlowBoundaryPushToleratesHorizontalStalls()
         t.testTabletEntryMotion()
-        print("PASS: 10 core checks (four edges, offsets, portrait, ownership, deadlines, keyboard, edge push, slow boundary, warp regression)")
+        t.testEdgeSendFastCommitShowsAcceptCrestAndSmoothRetract()
+        t.testEdgeSendContinuityAcrossSlowCancelAndReturnTail()
+        t.testWarpMotionExpirationAndReset()
+        print("PASS: 13 core checks (four edges, offsets, portrait, ownership, deadlines, keyboard, edge push, slow boundary, warp TTL, edge slit)")
     }
 }

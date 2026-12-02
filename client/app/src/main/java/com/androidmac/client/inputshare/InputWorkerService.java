@@ -19,9 +19,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class InputWorkerService extends IInputWorker.Stub {
     private static final String TAG = "MacTabInputWorker";
-    public static final int WORKER_VERSION = 1;
+    public static final int WORKER_VERSION = 5;
     private static final int PROTOCOL = 1;
-    private static final long LEASE_NS = 350_000_000L;
+    private static final long LEASE_NS = 1_500_000_000L;
 
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "mactab-worker-timer");
@@ -41,10 +41,11 @@ public final class InputWorkerService extends IInputWorker.Stub {
     private IBinder.DeathRecipient deathRecipient;
     private volatile IInputWorkerCallback callback;
 
-    private boolean active;
-    private long epoch;
+    private volatile boolean active;
+    private volatile long epoch;
     private long lastSeq;
-    private long heardNs;
+    private volatile long heardNs;
+    private int sampleErrorStreak;
     private int buttons;
     private int[] dimensions = new int[]{2960, 1848, 0};
     private float gainX = 2f, gainY = 2f;
@@ -86,6 +87,7 @@ public final class InputWorkerService extends IInputWorker.Stub {
             }
             clientToken = token;
             callback = cb;
+            deathRecipient = null;
             if (token != null) {
                 deathRecipient = () -> {
                     synchronized (InputWorkerService.this) {
@@ -100,6 +102,8 @@ public final class InputWorkerService extends IInputWorker.Stub {
                     }
                 };
                 token.linkToDeath(deathRecipient, 0);
+            } else if (cb == null) {
+                stopSamplerLocked();
             }
             j.put("ok", true);
             j.put("workerVersion", WORKER_VERSION);
@@ -228,21 +232,23 @@ public final class InputWorkerService extends IInputWorker.Stub {
             cachedLocked = false;
             lastDisplayCheckNs = System.nanoTime();
             if (!Float.isFinite(x) || !Float.isFinite(y) || x < 0 || x >= dimensions[0] || y < 0 || y >= dimensions[1]) {
-                return new JSONObject().put("type", "rejected").put("epoch", wantedEpoch).put("reason", "entry_outside_display").toString();
+                return stateLocked("rejected").put("reason", "entry_outside_display").toString();
             }
             if (!seekLocked(x, y)) {
                 return stateLocked("rejected").put("reason", "cursor_alignment_failed").toString();
             }
             active = true;
+            sampleErrorStreak = 0;
             heardNs = System.nanoTime();
             lastInputNs = heardNs;
+            Log.i(TAG, "enterSession epoch=" + epoch + " pos=(" + x + "," + y + ") edge=" + edge);
             if (overlay != null && edge != null && !edge.isEmpty()) {
                 if (overlayTimeout != null) overlayTimeout.cancel(false);
                 overlayGeneration++;
                 try {
                     overlay.emerge(edge, finiteOr(position, 0.5f), dimensions[0], dimensions[1], finiteOr(tilt, 0f));
                     overlay.updateCursor(x, y);
-                } catch (Exception e) {
+                } catch (Throwable e) {
                     overlay.close(); overlay = null;
                     emitEvent(new JSONObject().put("type", "overlay_unavailable"));
                 }
@@ -258,11 +264,16 @@ public final class InputWorkerService extends IInputWorker.Stub {
     }
 
     @Override
-    public synchronized String leaveSession(long targetEpoch) {
+    public synchronized String leaveSession(long targetEpoch, boolean keepOverlay) {
         try {
             if (targetEpoch == epoch) {
+                Log.i(TAG, "leaveSession epoch=" + targetEpoch + " keepOverlay=" + keepOverlay);
                 releaseLocked();
-                hideOverlayLocked();
+                if (keepOverlay) {
+                    scheduleOverlayHideFallbackLocked();
+                } else {
+                    hideOverlayLocked();
+                }
             }
             scheduleSampleLocked(1500);
             if (android != null) return stateLocked("left").toString();
@@ -274,10 +285,9 @@ public final class InputWorkerService extends IInputWorker.Stub {
 
     @Override
     public void heartbeat(long targetEpoch) {
-        synchronized (this) {
-            if (active && targetEpoch == epoch) {
-                heardNs = System.nanoTime();
-            }
+        // Lock-free so transient system_server stalls in the sampler can never delay heartbeats.
+        if (active && targetEpoch == epoch) {
+            heardNs = System.nanoTime();
         }
     }
 
@@ -380,9 +390,15 @@ public final class InputWorkerService extends IInputWorker.Stub {
             overlayGeneration++;
             if (overlayTimeout != null) overlayTimeout.cancel(false);
             try {
-                if (android.locked() || "hide".equals(phase)) { overlay.hide(); return; }
+                long now = System.nanoTime();
+                if (dimensions == null || now - lastDisplayCheckNs >= 250_000_000L) {
+                    dimensions = android.display();
+                    cachedLocked = android.locked();
+                    lastDisplayCheckNs = now;
+                }
+                if (cachedLocked || "hide".equals(phase)) { overlay.hide(); return; }
                 if ("cancel".equals(phase)) { overlay.cancelPeek(); return; }
-                int[] d = android.display();
+                int[] d = dimensions;
                 if ("emerge".equals(phase)) {
                     overlay.emerge(edge, finiteOr(position, 0.5f), d[0], d[1], finiteOr(tilt, 0f));
                 } else if ("absorb".equals(phase) || "exit".equals(phase)) {
@@ -396,7 +412,7 @@ public final class InputWorkerService extends IInputWorker.Stub {
                         }
                     }, 180, TimeUnit.MILLISECONDS);
                 }
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 overlay.close(); overlay = null;
                 try { emitEvent(new JSONObject().put("type", "overlay_unavailable")); } catch (Exception ignored) {}
             }
@@ -404,26 +420,29 @@ public final class InputWorkerService extends IInputWorker.Stub {
     }
 
     @Override
-    public synchronized String sendScroll(long targetEpoch, long seq, float h, float v, int nextButtons, boolean ack) {
+    public void sendScroll(long targetEpoch, long seq, float h, float v, boolean ack) {
         long received = System.nanoTime();
-        try {
+        long submitted = 0;
+        boolean ignored = false;
+        synchronized (this) {
             if (!active || targetEpoch != epoch || seq <= lastSeq) {
-                return ack ? new JSONObject().put("type", "ignored").put("seq", seq).toString() : "";
+                ignored = true;
+            } else if (android != null && Float.isFinite(h) && Float.isFinite(v) && Math.abs(h) <= 127 && Math.abs(v) <= 127) {
+                heardNs = received;
+                lastInputNs = received;
+                try {
+                    android.scroll(h, v, buttons);
+                    lastSeq = seq;
+                    submitted = System.nanoTime();
+                } catch (Throwable ignoredErr) {}
             }
-            if (android == null || !Float.isFinite(h) || !Float.isFinite(v) || Math.abs(h) > 127 || Math.abs(v) > 127) {
-                return "";
-            }
-            heardNs = received;
-            lastInputNs = received;
-            android.scroll(h, v, nextButtons);
-            lastSeq = seq;
-            if (ack) {
-                return new JSONObject().put("type", "ack").put("seq", seq)
-                        .put("receivedNs", received).put("submittedNs", System.nanoTime()).toString();
-            }
-            return "";
-        } catch (Throwable t) {
-            return "";
+        }
+        if (ack) {
+            try {
+                if (ignored) emitEvent(new JSONObject().put("type", "ignored").put("seq", seq));
+                else if (submitted > 0) emitEvent(new JSONObject().put("type", "ack").put("seq", seq)
+                        .put("receivedNs", received).put("submittedNs", submitted));
+            } catch (Exception ignoredErr) {}
         }
     }
 
@@ -505,32 +524,75 @@ public final class InputWorkerService extends IInputWorker.Stub {
         if (timer.isShutdown() || callback == null) return;
         stopSamplerLocked();
         sampleFuture = timer.schedule(() -> {
+            final AndroidInput inputRef;
+            final boolean isActiveSnapshot;
+            final boolean checkMeta;
+            final int[] prevDims;
+            final boolean prevLocked;
             synchronized (InputWorkerService.this) {
                 if (callback == null || android == null) return;
+                inputRef = android;
+                isActiveSnapshot = active;
+                long nowBefore = System.nanoTime();
+                checkMeta = !isActiveSnapshot || (nowBefore - lastDisplayCheckNs >= 250_000_000L);
+                prevDims = dimensions;
+                prevLocked = cachedLocked;
+            }
+            // Perform system_server Binder IPC OUTSIDE the worker monitor lock so transient
+            // WindowManager / Recents transitions never block mouse/touchpad/keyboard/heartbeat.
+            int[] fetchedDims = prevDims;
+            boolean fetchedLocked = prevLocked;
+            PointF fetchedPos = null;
+            Exception ipcError = null;
+            try {
+                if (checkMeta) {
+                    fetchedDims = inputRef.display();
+                    fetchedLocked = inputRef.locked();
+                }
+                fetchedPos = inputRef.position();
+            } catch (Exception e) {
+                ipcError = e;
+            }
+
+            synchronized (InputWorkerService.this) {
+                if (callback == null || android == null) return;
+                long now = System.nanoTime();
+                if (ipcError != null) {
+                    sampleErrorStreak++;
+                    if (sampleErrorStreak >= 5 && active) {
+                        Log.w(TAG, "sample IPC failed 5x, releasing session: " + ipcError.getMessage());
+                        releaseLocked();
+                        hideOverlayLocked();
+                        scheduleSampleLocked(1500);
+                    } else {
+                        scheduleSampleLocked(active ? 50 : 1500);
+                    }
+                    return;
+                }
+                sampleErrorStreak = 0;
                 try {
-                    long now = System.nanoTime();
-                    boolean checkMeta = !active || (now - lastDisplayCheckNs >= 250_000_000L);
-                    int[] d = checkMeta ? android.display() : dimensions;
-                    boolean locked = checkMeta ? android.locked() : cachedLocked;
                     if (checkMeta) {
                         lastDisplayCheckNs = now;
-                        cachedLocked = locked;
+                        cachedLocked = fetchedLocked;
                     }
+                    int[] d = fetchedDims;
+                    boolean locked = fetchedLocked;
+                    PointF p = fetchedPos;
                     String reason = null;
                     if (active && now - heardNs > LEASE_NS) reason = "lease_expired";
                     else if (active && locked) reason = "tablet_locked";
                     else if (active && (d[0] != dimensions[0] || d[1] != dimensions[1] || d[2] != dimensions[2])) reason = "display_changed";
                     dimensions = d;
                     if (reason != null) {
+                        Log.i(TAG, "revoked epoch=" + epoch + " reason=" + reason + " heardAgeMs=" + ((now - heardNs) / 1_000_000L));
                         releaseLocked();
                         hideOverlayLocked();
                         if ("lease_expired".equals(reason)) leaseReleaseCount.incrementAndGet();
-                        emitEvent(buildStateLocked("revoked", android.position(), locked, now).put("reason", reason));
+                        emitEvent(buildStateLocked("revoked", p, locked, now).put("reason", reason));
                         scheduleSampleLocked(1500);
                         return;
                     }
                     if (active) {
-                        PointF p = android.position();
                         boolean emerging = overlay != null && overlay.isEmerging();
                         if (emerging) overlay.updateCursor(p.x, p.y);
                         boolean posChanged = p.x != lastSentX || p.y != lastSentY;
@@ -539,22 +601,22 @@ public final class InputWorkerService extends IInputWorker.Stub {
                         boolean recentInput = (now - lastInputNs) < 200_000_000L;
                         float edgeMargin = 100f;
                         boolean nearBorder = p.x <= edgeMargin || p.x >= d[0] - edgeMargin || p.y <= edgeMargin || p.y >= d[1] - edgeMargin;
-                        boolean keepAliveDue = (now - lastEmitNs) >= 240_000_000L;
+                        boolean keepAliveDue = (now - lastEmitNs) >= 180_000_000L;
                         if (posChanged || metaChanged || keepAliveDue) {
                             emitEvent(buildStateLocked("state", p, locked, now));
                         }
-                        int nextMs = (emerging || (nearBorder && (posChanged || recentInput))) ? 10 : ((posChanged || recentInput) ? 16 : 200);
+                        int nextMs = emerging ? 8 : ((nearBorder && (posChanged || recentInput)) ? 10 : ((posChanged || recentInput) ? 16 : 200));
                         scheduleSampleLocked(nextMs);
                     } else {
                         boolean changed = lastSentActive || locked != lastSentLocked || d[0] != lastSentW || d[1] != lastSentH || d[2] != lastSentRot;
                         if (changed) {
-                            emitEvent(buildStateLocked("state", android.position(), locked, now));
+                            emitEvent(buildStateLocked("state", p, locked, now));
                         }
                         scheduleSampleLocked(1500);
                     }
                 } catch (Exception e) {
-                    releaseLocked();
-                    scheduleSampleLocked(1500);
+                    Log.w(TAG, "sample emit error: " + e.getMessage());
+                    scheduleSampleLocked(active ? 50 : 1500);
                 }
             }
         }, ms, TimeUnit.MILLISECONDS);
@@ -565,7 +627,6 @@ public final class InputWorkerService extends IInputWorker.Stub {
     }
 
     private JSONObject buildStateLocked(String type, PointF p, boolean locked, long now) throws Exception {
-        if (active && overlay != null && overlay.isEmerging()) overlay.updateCursor(p.x, p.y);
         lastEmitNs = now;
         lastSentActive = active;
         lastSentLocked = locked;
@@ -606,6 +667,16 @@ public final class InputWorkerService extends IInputWorker.Stub {
         overlayGeneration++;
         if (overlayTimeout != null) overlayTimeout.cancel(false);
         if (overlay != null) overlay.hide();
+    }
+
+    private void scheduleOverlayHideFallbackLocked() {
+        long gen = ++overlayGeneration;
+        if (overlayTimeout != null) overlayTimeout.cancel(false);
+        overlayTimeout = timer.schedule(() -> {
+            synchronized (InputWorkerService.this) {
+                if (gen == overlayGeneration && overlay != null) overlay.hide();
+            }
+        }, 150, TimeUnit.MILLISECONDS);
     }
 
     private void fadeOverlayLocked() {

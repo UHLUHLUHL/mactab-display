@@ -14,7 +14,7 @@ import java.util.concurrent.*;
 /** One authenticated ADB-forwarded session. Does not install an APK or change system settings. */
 public final class Main {
     private static final int PROTOCOL = 1;
-    private static final long LEASE_NS = 350_000_000L;
+    private static final long LEASE_NS = 1_500_000_000L;
     private final AndroidInput android;
     private UhidDevice keyboard, mouse, touchpad;
     private final int[] tpIds = new int[5], tpXs = new int[5], tpYs = new int[5];
@@ -201,7 +201,11 @@ public final class Main {
         }
         if (type.equals("stop")) { release(); hideOverlay(); closed = true; return; }
         if (type.equals("leave")) {
-            if (m.optLong("epoch") == epoch) { release(); hideOverlay(); }
+            if (m.optLong("epoch") == epoch) {
+                release();
+                if (m.optBoolean("keepOverlay", false)) scheduleOverlayHideFallback();
+                else hideOverlay();
+            }
             emit(state("left"), true); scheduleSample(1500); return;
         }
         if (type.equals("enter")) {
@@ -213,7 +217,9 @@ public final class Main {
             cachedLocked = false;
             lastDisplayCheckNs = System.nanoTime();
             float x = finite(m.getDouble("x")), y = finite(m.getDouble("y"));
-            if (x < 0 || x >= dimensions[0] || y < 0 || y >= dimensions[1]) throw new IllegalArgumentException("entry outside display");
+            if (x < 0 || x >= dimensions[0] || y < 0 || y >= dimensions[1]) {
+                emit(state("rejected").put("reason", "entry_outside_display"), true); return;
+            }
             if (!seek(x, y)) { emit(state("rejected").put("reason", "cursor_alignment_failed"), true); return; }
             active = true; heardNs = System.nanoTime(); lastInputNs = heardNs;
             if (overlay != null && m.has("edge")) {
@@ -327,7 +333,7 @@ public final class Main {
                         boolean recentInput = (now - lastInputNs) < 200_000_000L;
                         float edgeMargin = 100f;
                         boolean nearBorder = p.x <= edgeMargin || p.x >= d[0] - edgeMargin || p.y <= edgeMargin || p.y >= d[1] - edgeMargin;
-                        boolean keepAliveDue = (now - lastEmitNs) >= 240_000_000L;
+                        boolean keepAliveDue = (now - lastEmitNs) >= 180_000_000L;
                         if (posChanged || metaChanged || keepAliveDue) {
                             emit(buildState("state", p, locked, now), false);
                         }
@@ -350,7 +356,6 @@ public final class Main {
     }
 
     private JSONObject buildState(String type, PointF p, boolean locked, long now) throws Exception {
-        if (active && overlay != null && overlay.isEmerging()) overlay.updateCursor(p.x, p.y);
         lastEmitNs = now;
         lastSentActive = active;
         lastSentLocked = locked;
@@ -403,6 +408,13 @@ public final class Main {
         overlayGeneration++;
         if (overlayTimeout != null) overlayTimeout.cancel(false);
         if (overlay != null) overlay.hide();
+    }
+    private void scheduleOverlayHideFallback() {
+        long generation = ++overlayGeneration;
+        if (overlayTimeout != null) overlayTimeout.cancel(false);
+        overlayTimeout = timer.schedule(() -> { synchronized (Main.this) {
+            if (generation == overlayGeneration && overlay != null) overlay.hide();
+        } }, 150, TimeUnit.MILLISECONDS);
     }
     private void fadeOverlay() {
         if (overlay == null) return;

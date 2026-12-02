@@ -42,14 +42,34 @@ final class TransitionPreview: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification:Notification) {
         let r = CGDisplayBounds(CGMainDisplayID())
         let screen = MacScreen(id:CGMainDisplayID(),bounds:Rect(r.minX,r.minY,r.width,r.height),name:"Preview")
-        let p = Point(r.maxX,r.midY)
-        transition.returned(screen:screen,edge:.right,point:p,direction:Point(-18,-10))
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.05) { [self] in transition.updateReceive(screen:screen,point:Point(r.maxX-48,r.midY-18),direction:Point(-18,-10)) }
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.22) { [self] in transition.updateReceive(screen:screen,point:Point(r.maxX-150,r.midY-45),direction:Point(-18,-10)) }
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.5) { [self] in
-            transition.sending(screen:screen,edge:.right,point:p,progress:0.9,direction:Point(18,8))
+        let bottomCenter = Point(r.midX, r.maxY - 1)
+
+        // 1. Fast commit on the bottom edge (sending immediately followed by sent)
+        transition.sending(screen: screen, edge: .bottom, point: bottomCenter, progress: 1.0, direction: Point(2, 16))
+        transition.sent()
+
+        // 2. Slow diagonal push followed by sent
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [self] in
+            transition.sending(screen: screen, edge: .bottom, point: Point(r.midX + 30, r.maxY - 1), progress: 0.35, direction: Point(8, 10))
         }
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.7) { [self] in transition.sent() }
-        DispatchQueue.main.asyncAfter(deadline:.now()+1.1) { exit(0) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) { [self] in
+            transition.sending(screen: screen, edge: .bottom, point: Point(r.midX + 38, r.maxY - 1), progress: 0.72, direction: Point(8, 10))
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.50) { [self] in
+            transition.sending(screen: screen, edge: .bottom, point: Point(r.midX + 46, r.maxY - 1), progress: 1.0, direction: Point(8, 10))
+            transition.sent()
+        }
+
+        // 3. Receive emerge on the bottom edge for side-by-side comparison
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { [self] in
+            transition.returned(screen: screen, edge: .bottom, point: bottomCenter, direction: Point(-4, -14))
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.90) { [self] in
+            transition.updateReceive(screen: screen, point: Point(r.midX - 10, r.maxY - 48), direction: Point(-4, -14))
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.08) { [self] in
+            transition.updateReceive(screen: screen, point: Point(r.midX - 24, r.maxY - 150), direction: Point(-4, -14))
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.45) { exit(0) }
     }
 }

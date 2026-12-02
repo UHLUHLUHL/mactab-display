@@ -70,6 +70,7 @@ class InputShareActivity : AppCompatActivity() {
     private var pairedNow = false
     private var actionInFlight = false
     private var directEndpoint: InputShareService.DirectEndpoint? = null
+    private val stateChangedListener: () -> Unit = { runOnUiThread { render() } }
 
     private val shizukuBinderListener = Shizuku.OnBinderReceivedListener {
         runOnUiThread { render() }
@@ -155,7 +156,7 @@ class InputShareActivity : AppCompatActivity() {
         render()
         Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
         Shizuku.addRequestPermissionResultListener(shizukuPermListener)
-        InputShareService.onStateChanged = { runOnUiThread { render() } }
+        InputShareService.onStateChanged = stateChangedListener
     }
 
     override fun onStart() {
@@ -175,7 +176,9 @@ class InputShareActivity : AppCompatActivity() {
     override fun onDestroy() {
         Shizuku.removeBinderReceivedListener(shizukuBinderListener)
         Shizuku.removeRequestPermissionResultListener(shizukuPermListener)
-        InputShareService.onStateChanged = null
+        if (InputShareService.onStateChanged === stateChangedListener) {
+            InputShareService.onStateChanged = null
+        }
         pairDialog?.dismiss()
         closeConnection(sendBye = false)
         super.onDestroy()

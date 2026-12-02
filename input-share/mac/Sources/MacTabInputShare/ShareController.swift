@@ -190,6 +190,7 @@ final class ShareController {
     private var warpMotion = WarpMotion()
     private var entryPoint: Point?
     private var buttons = 0
+    private var lastRemoteButtonReleaseAt = 0.0
     private var localKeys = Set<UInt16>()
     private let motionTypes: Set<CGEventType> = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
     private var pending: [(CGEventType, CGEvent)] = []
@@ -198,12 +199,19 @@ final class ShareController {
     private var capsLock = false
     private var fractionX = 0.0, fractionY = 0.0
     private var lastReceive = 0.0
+    private var cursorSequence: UInt64 = 0
+    private var lastInwardSequence: UInt64 = 0
+    private var canUseExitPosition: Bool {
+        now - lastCursorAt < 0.45 && (selectedPeer != nil || cursorSequence >= lastInwardSequence)
+    }
     private var lastCursorAt = 0.0
     private var lastMotionTrace = 0.0
     private var nextTimingSample = 0.0
     private var timingSample: (sequence: UInt64, sent: Double)?
     private var tabletOverlay = false
     private var lastPreviewAt = 0.0
+    private var directConnectedAt = 0.0
+    private var directFailStreak = 0
     private var stableDeviceID: String?
     private var reconnectAttempt = 0
     private var retryGeneration = 0
@@ -326,10 +334,14 @@ final class ShareController {
             self?.autoConnectPeersIfDiscovered(peers)
         }
         capture.onWarp = { [weak self] from, to in
-            self?.warpMotion.record(from:from,to:to)
+            guard let self else { return }
+            self.warpMotion.record(from: from, to: to, now: self.now)
             HandoffTrace.write("warp from=\(from) to=\(to)")
         }
-        macInjector.onWarp = { [weak self] from, to in self?.warpMotion.record(from: from, to: to) }
+        macInjector.onWarp = { [weak self] from, to in
+            guard let self else { return }
+            self.warpMotion.record(from: from, to: to, now: self.now)
+        }
         macInjector.preparePaste = { [weak self] in self?.exchange.preparePaste() ?? false }
         trackpad.onFrame = { [weak self] frame in
             self?.handleTrackpadFrame(frame)
@@ -669,7 +681,7 @@ final class ShareController {
         activeTransport = nil
         activeDeviceLabel = nil
         lastFailureKind = nil
-        enabled = true; ready = false; tabletLocked = false; retryGeneration += 1; reconnectAttempt = 0
+        enabled = true; ready = false; tabletLocked = false; tabletOverlay = false; retryGeneration += 1; reconnectAttempt = 0
         stableDeviceID = nil; desktopConfigured = false; desktopIssue = nil; peerDisplayInputs = []
         incomingControl.reconnect()
         remoteMonitors = []
@@ -710,6 +722,7 @@ final class ShareController {
         transportReason = nil
         if !DesktopBuild.standalone { _ = DirectTabletTransport.consumeHandoff(recovery: true) }
         lastFailureKind = nil
+        tabletOverlay = false
         enabled = false; ready = false; retryGeneration += 1
         returnToMac(); stopTransports(); removeTap(); setStatus("입력 공유가 중지됐습니다")
         syncWatchdog()
@@ -760,7 +773,11 @@ final class ShareController {
     }
 
     private func checkDirectRecovery() {
-        guard !DesktopBuild.standalone, !manualStop, now >= nextRecoveryCheck else { return }
+        guard !DesktopBuild.standalone, !manualStop else { return }
+        if activeTransport == "direct", ready, directFailStreak > 0, now - directConnectedAt >= 15.0 {
+            directFailStreak = 0
+        }
+        guard now >= nextRecoveryCheck else { return }
         nextRecoveryCheck = now + 0.5
         if let pending = pendingDirect {
             if Date() >= pending.expiresAt { pendingDirect = nil }
@@ -945,12 +962,21 @@ final class ShareController {
         incomingControl.leave()
         let wasSharing = owner.state != .local
         let exitTabletPoint = tabletPoint
-        if wasSharing { HandoffTrace.write("return epoch=\(owner.epoch) from=\(owner.state) reason=\(reason ?? "explicit") native=\(tabletPoint) seq=\(owner.sequence)") }
-        if wasSharing { sendTransport(["type":"leave", "epoch":owner.epoch]) }
-        owner.leave(now: now); outgoingShortcuts.reset(); keyboard.release(); trackpad.resetRemoteState(); buttons = 0; pending.removeAll(); entryTrackpadFrame = nil
+        if wasSharing {
+            NSLog("Input Share returnToMac: reason=%@ exit=%@", reason ?? "explicit", exitDelta != nil ? "edge" : "non-edge")
+            HandoffTrace.write("return epoch=\(owner.epoch) from=\(owner.state) reason=\(reason ?? "explicit") native=\(tabletPoint) seq=\(owner.sequence)")
+        }
+        let keepOverlay = wasSharing && enabled && exitDelta != nil && tabletOverlay
+        if wasSharing {
+            sendTransport(keepOverlay
+                ? ["type": "leave", "epoch": owner.epoch, "keepOverlay": true]
+                : ["type": "leave", "epoch": owner.epoch])
+        }
+        owner.leave(now: now); outgoingShortcuts.reset(); keyboard.release(); trackpad.resetRemoteState(); buttons = 0; pending.removeAll(); entryTrackpadFrame = nil; localKeys.removeAll()
         timingSample = nil
         fractionX = 0; fractionY = 0; setTransportInteractive(false)
         let restore = point ?? entryPoint ?? macScreen.bounds.center
+        warpMotion.reset()
         capture.release(at:wasSharing ? restore : nil)
         if tabletOverlay {
             if wasSharing, enabled, let exitDelta {
@@ -1002,14 +1028,20 @@ final class ShareController {
             directTablet.stop()
             selectedDirectTablet = nil
             connectingTransport = nil
+            if !wasReady || (now - directConnectedAt < 15.0) {
+                directFailStreak = min(4, directFailStreak + 1)
+            }
             if wasReady && !autoReconnect {
                 stop(manual: true)
                 setStatus(text)
             } else if let deadline = directDeadline, now >= deadline {
                 directDeadline = nil
-                nextRecoveryCheck = now + 10
+                let backoff = min(120.0, 15.0 * pow(2.0, Double(max(0, directFailStreak - 1))))
+                nextRecoveryCheck = now + backoff
                 connectViaADBFallback()
             } else {
+                let backoff = min(60.0, 4.0 * pow(2.0, Double(max(0, directFailStreak - 1))))
+                nextRecoveryCheck = max(nextRecoveryCheck, now + backoff)
                 waitForDirect(reason: "Shizuku 직접 연결 재시도 중 · " + text)
             }
             return
@@ -1078,7 +1110,12 @@ final class ShareController {
             onUpdate?()
         }
         if let locked = m["locked"] as? Bool { tabletLocked = locked }
-        if let x = (m["x"] as? NSNumber)?.doubleValue, let y = (m["y"] as? NSNumber)?.doubleValue, x.isFinite, y.isFinite {
+        let epoch = (m["epoch"] as? NSNumber)?.uint64Value ?? 0
+        let sampleSequence = (m["lastSeq"] as? NSNumber)?.uint64Value ?? 0
+        let currentSample = selectedPeer != nil || owner.state == .local ||
+            (epoch == owner.epoch && sampleSequence >= cursorSequence)
+        if currentSample, let x = (m["x"] as? NSNumber)?.doubleValue, let y = (m["y"] as? NSNumber)?.doubleValue, x.isFinite, y.isFinite {
+            cursorSequence = sampleSequence
             tabletPoint = Point(x,y); lastCursorAt = now
         }
         if DesktopBuild.standalone, ready, !desktopConfigured, !applyingProfile,
@@ -1090,7 +1127,6 @@ final class ShareController {
             desktopConfigured = true;desktopIssue = nil;resumingDesktop = false
             rebuildDisplayCache();syncRemoteConfig();setStatus(desktopSummary)
         }
-        let epoch = (m["epoch"] as? NSNumber)?.uint64Value ?? 0
         switch type {
         case "hello":
             if selectedPeer != nil {
@@ -1108,6 +1144,7 @@ final class ShareController {
             if let target = selectedDirectTablet {
                 settings.set(target.fingerprint, forKey: "lastDirectTabletFingerprint")
                 owner.resume(after: epoch)
+                directConnectedAt = now
                 transportReason = nil
             }
             NSLog("Input Share transport ready: %@", activeTransport ?? "unknown")
@@ -1360,6 +1397,7 @@ final class ShareController {
     /// true means the input belongs to Android and must not also reach Mac apps.
     private func event(_ type:CGEventType,_ e:CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            localKeys.removeAll()
             returnToMac(reason:"입력 수집이 중단돼 Mac으로 돌아왔습니다")
             if type == .tapDisabledByTimeout, let tap { CGEvent.tapEnable(tap:tap,enable:true) }
             return false
@@ -1382,7 +1420,7 @@ final class ShareController {
         }
         if [.mouseMoved,.leftMouseDragged,.rightMouseDragged,.otherMouseDragged].contains(type) {
             let raw = Point(e.getDoubleValueField(.mouseEventDeltaX),e.getDoubleValueField(.mouseEventDeltaY))
-            let corrected = warpMotion.filter(raw)
+            let corrected = warpMotion.filter(raw, now: now)
             if raw != corrected {
                 HandoffTrace.write("warp-corrected raw=\(raw) corrected=\(corrected)")
                 e.setDoubleValueField(.mouseEventDeltaX,value:corrected.x)
@@ -1430,9 +1468,11 @@ final class ShareController {
             if transition.isReceiving {
                 transition.updateReceive(screen:macScreen,point:p,direction:d)
             }
-            if !tabletLocked, validLayout, localKeys.isEmpty, !macInjector.hasHeldInput,
+            if !tabletLocked, validLayout, !macInjector.hasHeldInput,
                CGEventSource.buttonState(.combinedSessionState,button:.left) == false,
                CGEventSource.buttonState(.combinedSessionState,button:.right) == false {
+                pruneReleasedLocalKeys()
+                if localKeys.isEmpty {
                 if usingFreeArrangement {
                     let fa = freeArrangement
                     if let hit = screens.lazy.compactMap({ s -> (MacScreen, EdgeBridge, Point)? in
@@ -1455,6 +1495,8 @@ final class ShareController {
                         }
                     }
                 } else if let target = layout.boundaryPoint(at:p,mac:macScreen.bounds,width:targetWidth,height:targetHeight) {
+                    // Raw finger frames drive the tablet edge. Let Quartz move the local cursor normally.
+                    if selectedPeer == nil && trackpad.ownsPointerEvent(e, now: now) { return false }
                     let outward = outwardDelta(d, edge: layout.edge)
                     if edgePush.lastContact > 0 || outward > 0 {
                         let wasIdle = edgePush.lastContact == 0
@@ -1466,6 +1508,7 @@ final class ShareController {
                             return false
                         }
                     }
+                }
                 }
             }
             if edgePush.lastContact > 0 {
@@ -1503,13 +1546,19 @@ final class ShareController {
                 "bridges": self.freeArrangement.bridges().map { $0.toPayload() },
                 "ignoredMonitors": Array(self.hiddenRemoteMonitorIDs).sorted(),
             ]
+            if self.selectedPeer == nil { self.owner.tabletRequestSent(now: self.now) }
             self.sendTransport(payload)
         }
         onUpdate?(); return true
     }
+    private func pruneReleasedLocalKeys() {
+        guard !localKeys.isEmpty else { return }
+        localKeys = localKeys.filter { CGEventSource.keyState(.combinedSessionState, key: CGKeyCode($0)) }
+    }
     private func commitEnter(at p:Point,target:Point,delta d:Point,flags:CGEventFlags) -> Bool {
         exchange.leaving()
         if selectedPeer != nil, macInjector.active { returnToMac() }
+        cursorSequence = 0; lastInwardSequence = 0
         let epoch = owner.enter(now:now); entryFlags = flags; pending.removeAll(); entryTrackpadFrame = nil
         syncTrackpadMode(); syncWatchdog()
         HandoffTrace.write("enter epoch=\(epoch) mac=\(p) target=\(target)")
@@ -1529,22 +1578,27 @@ final class ShareController {
             if self.tabletOverlay {
                 payload["tilt"] = params.tilt
             }
+            if self.selectedPeer == nil { self.owner.tabletRequestSent(now: self.now) }
             self.sendTransport(payload)
         }
         onUpdate?(); return true
     }
     private func tabletEdgeParams(tabletPos:Point,delta:Point) -> (edge:String,position:Double,tilt:Double) {
-        let clamp = { (v:Double) in min(0.85, max(-0.85, v)) }
+        let dampedTilt = { (tangent: Double, normal: Double) -> Double in
+            let denom = hypot(tangent, max(12.0, abs(normal) + 12.0))
+            let raw = denom > 0.001 ? tangent / denom : 0.0
+            return min(0.70, max(-0.70, raw))
+        }
         let tw = max(1.0, targetWidth), th = max(1.0, targetHeight)
         switch layout.edge {
         case .left:
-            return ("right", tabletPos.y/th, clamp(delta.y/max(1.0, abs(delta.x))))
+            return ("right", tabletPos.y/th, dampedTilt(delta.y, delta.x))
         case .right:
-            return ("left", tabletPos.y/th, clamp(delta.y/max(1.0, abs(delta.x))))
+            return ("left", tabletPos.y/th, dampedTilt(delta.y, delta.x))
         case .top:
-            return ("bottom", tabletPos.x/tw, clamp(delta.x/max(1.0, abs(delta.y))))
+            return ("bottom", tabletPos.x/tw, dampedTilt(delta.x, delta.y))
         case .bottom:
-            return ("top", tabletPos.x/tw, clamp(delta.x/max(1.0, abs(delta.y))))
+            return ("top", tabletPos.x/tw, dampedTilt(delta.x, delta.y))
         }
     }
     private func previewEdge(at point:Point,target:Point,progress:Double,delta:Point) {
@@ -1557,16 +1611,25 @@ final class ShareController {
     private func handleTrackpadFrame(_ frame: TrackpadManager.Frame) {
         guard enabled, ready else { return }
         if owner.state == .local {
+            pruneReleasedLocalKeys()
             guard !tabletLocked, validLayout, !frame.button, buttons == 0, localKeys.isEmpty,
+                  CGEventSource.buttonState(.combinedSessionState, button: .left) == false,
+                  CGEventSource.buttonState(.combinedSessionState, button: .right) == false,
                   let delta = frame.singleFingerDelta,
                   let cgPos = CGEvent(source: nil)?.location else { return }
             let p = Point(cgPos.x, cgPos.y)
             guard let target = layout.boundaryPoint(at: p, mac: macScreen.bounds, width: targetWidth, height: targetHeight, margin: 2.5) else { return }
             let outward = outwardDelta(delta)
-            guard outward > 0.1 else { return }
+            guard outward > 0.1 || (selectedPeer == nil && edgePush.lastContact > 0) else { return }
             let wasIdle = edgePush.lastContact == 0
             let commit = edgePush.pushSmooth(outward: outward, atBoundary: true, now: now)
             if wasIdle && edgePush.lastContact > 0 { syncTrackpadMode(); syncWatchdog() }
+            if edgePush.lastContact == 0 {
+                transition.cancelSending()
+                if tabletOverlay { sendTransport(["type":"transition", "phase":"cancel"]) }
+                syncTrackpadMode(); syncWatchdog()
+                return
+            }
             previewEdge(at: p, target: target, progress: edgePush.progress, delta: delta)
             if commit { _ = commitEnter(at: p, target: target, delta: delta, flags: CGEvent(source: nil)?.flags ?? []) }
             return
@@ -1578,12 +1641,14 @@ final class ShareController {
             return
         }
         guard owner.state == .remote else { return }
-        if !frame.button, buttons == 0, keyboard.keys.isEmpty, now - lastCursorAt < 0.45,
+        if !frame.button, buttons == 0, keyboard.keys.isEmpty, canUseExitPosition,
+           now - lastRemoteButtonReleaseAt > 0.12,
            let delta = frame.singleFingerDelta,
            let p = layout.exit(at:tabletPoint,delta:delta,mac:macScreen.bounds,width:tabletWidth,height:tabletHeight) {
             returnToMac(reason:"Mac 조작 중 · 화면 끝에서 갤탭으로 이동",point:p,exitDelta:delta); return
         }
         sendInput(["type":"touchpad","c":frame.contacts,"t":frame.scanTime100Us,"b":frame.button ? 1 : 0])
+        if let delta = frame.singleFingerDelta, outwardDelta(delta) > 0 { lastInwardSequence = owner.sequence }
     }
     private func handleRemote(_ type:CGEventType,_ e:CGEvent) {
         switch type {
@@ -1594,23 +1659,29 @@ final class ShareController {
                 lastMotionTrace = now
                 HandoffTrace.write("remote event=\(e.location) delta=\(delta) native=\(tabletPoint) age=\(now-lastCursorAt) seq=\(owner.sequence) focus=\(NSApp.isActive)")
             }
-            if selectedPeer == nil, !trackpad.physicalButton && buttons == 0 && keyboard.keys.isEmpty && now-lastCursorAt < 0.45,
+            if selectedPeer == nil, !trackpad.physicalButton && buttons == 0 && keyboard.keys.isEmpty && canUseExitPosition,
+               now - lastRemoteButtonReleaseAt > 0.12,
                let p = layout.exit(at:tabletPoint,delta:delta,mac:macScreen.bounds,width:tabletWidth,height:tabletHeight) {
                 returnToMac(reason:"Mac 조작 중 · 화면 끝에서 갤탭으로 이동",point:p,exitDelta:delta); return
             }
             fractionX += delta.x * pointerSpeed; fractionY += delta.y * pointerSpeed
             let dx = Int(fractionX.rounded()), dy = Int(fractionY.rounded()); fractionX -= Double(dx); fractionY -= Double(dy)
-            if dx != 0 || dy != 0 { sendInput(["type":"pointer","dx":max(-32767,min(32767,dx)),"dy":max(-32767,min(32767,dy)),"buttons":buttons]) }
+            if dx != 0 || dy != 0 {
+                sendInput(["type":"pointer","dx":max(-32767,min(32767,dx)),"dy":max(-32767,min(32767,dy)),"buttons":buttons])
+                if outwardDelta(Point(Double(dx),Double(dy))) > 0 { lastInwardSequence = owner.sequence }
+            }
         case .leftMouseDown,.rightMouseDown,.otherMouseDown,.leftMouseUp,.rightMouseUp,.otherMouseUp:
             let down = type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
             if down, (type == .leftMouseDown || type == .rightMouseDown), trackpad.ownsPointerEvent(e, now: now) {
                 trackpad.pushButtonState(true); return
             }
-            if !down, (type == .leftMouseUp || type == .rightMouseUp), trackpad.physicalButton, trackpad.ownsPointerEvent(e, now: now) {
+            if !down, (type == .leftMouseUp || type == .rightMouseUp), trackpad.physicalButton,
+               (buttons == 0 || trackpad.ownsPointerEvent(e, now: now)) {
+                lastRemoteButtonReleaseAt = now
                 trackpad.pushButtonState(false); return
             }
             let bit = 1 << min(4,max(0,Int(e.getIntegerValueField(.mouseEventButtonNumber))))
-            if down { buttons |= bit } else { buttons &= ~bit }
+            if down { buttons |= bit } else { buttons &= ~bit; if buttons == 0 { lastRemoteButtonReleaseAt = now } }
             sendInput(["type":"pointer","dx":0,"dy":0,"buttons":buttons])
         case .scrollWheel:
             let continuous = e.getIntegerValueField(.scrollWheelEventIsContinuous) != 0

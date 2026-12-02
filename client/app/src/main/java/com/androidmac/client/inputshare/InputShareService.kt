@@ -155,13 +155,16 @@ class InputShareService : Service() {
         }
     }
 
+    private var explicitlyStopped = false
     private val clientToken = Binder()
     private val acceptExec = Executors.newSingleThreadExecutor { r -> Thread(r, "mactab-direct-accept").apply { isDaemon = true } }
+    private val clientExec = Executors.newSingleThreadExecutor { r -> Thread(r, "mactab-direct-client").apply { isDaemon = true } }
     private val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "mactab-direct-worker").apply { isDaemon = true } }
     private val stopped = AtomicBoolean(false)
     private val recoveryExec = Executors.newSingleThreadScheduledExecutor()
     private var recoveryTask: java.util.concurrent.ScheduledFuture<*>? = null
     @Volatile private var recoveryClient: ControlClient? = null
+    private var recoveryFailStreak = 0
 
     @Volatile private var worker: IInputWorker? = null
     @Volatile private var serverSocket: SSLServerSocket? = null
@@ -169,9 +172,17 @@ class InputShareService : Service() {
     @Volatile private var outgoingQueue: ArrayBlockingQueue<String>? = null
     @Volatile private var rebindAttempted = false
 
+    private val nsdLock = Any()
     private var nsdManager: NsdManager? = null
     private var nsdListener: NsdManager.RegistrationListener? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
+
+    // Reused buffers for single client-reader thread dispatchMessage
+    private val tpIds = IntArray(5)
+    private val tpTips = BooleanArray(5)
+    private val tpXs = IntArray(5)
+    private val tpYs = IntArray(5)
+    private val kbReport = ByteArray(8)
 
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(packageName, InputWorkerService::class.java.name))
@@ -196,11 +207,18 @@ class InputShareService : Service() {
                     val regRaw = w.registerClient(clientToken, workerCallback)
                     val reg = JSONObject(regRaw)
                     val ver = reg.optInt("workerVersion", -1)
-                    if (ver != InputWorkerService.WORKER_VERSION && !rebindAttempted) {
-                        rebindAttempted = true
-                        Log.w(TAG, "Stale UserService version=$ver (expected ${InputWorkerService.WORKER_VERSION}); recreating")
-                        runCatching { Shizuku.unbindUserService(userServiceArgs, this, true) }
-                        bindShizukuWorker()
+                    if (ver != InputWorkerService.WORKER_VERSION) {
+                        if (!rebindAttempted) {
+                            rebindAttempted = true
+                            Log.w(TAG, "Stale UserService version=$ver (expected ${InputWorkerService.WORKER_VERSION}); recreating")
+                            runCatching { Shizuku.unbindUserService(userServiceArgs, this, true) }
+                            Thread.sleep(250)
+                            if (!stopped.get()) bindShizukuWorker()
+                        } else {
+                            worker = null
+                            workerReady = false
+                            updateStatus("Shizuku 워커 버전 불일치 ($ver)")
+                        }
                         return@execute
                     }
                     rebindAttempted = false
@@ -243,6 +261,7 @@ class InputShareService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            explicitlyStopped = true
             stopSelf()
             return START_NOT_STICKY
         }
@@ -278,8 +297,11 @@ class InputShareService : Service() {
         runCatching { activeSocket?.close() }
         runCatching { serverSocket?.close() }
         runCatching { worker?.releaseAll() }
-        runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, false) }
+        runCatching { worker?.registerClient(null, null) }
+        worker = null
+        runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, explicitlyStopped) }
         acceptExec.shutdownNow()
+        clientExec.shutdownNow()
         ioExec.shutdownNow()
         updateStatus("중지됨")
         super.onDestroy()
@@ -309,6 +331,7 @@ class InputShareService : Service() {
 
     private fun setDirectConnected(value: Boolean) {
         directConnected = value
+        if (value) recoveryFailStreak = 0
         if (!stopped.get()) runCatching {
             getSystemService(NotificationManager::class.java).notify(NOTIF_ID, directNotification())
         }
@@ -365,7 +388,16 @@ class InputShareService : Service() {
             client.send(JSONObject().put("type", "inputShareRecovery").put("proto", 2)
                 .put("device", Build.MODEL).put("inputShareDirect", JSONObject()
                     .put("port", ep.port).put("fingerprint", ep.fingerprint).put("token", ep.token)))
-            return if (client.read().optString("state") == "offered") 3 else 10
+            val st = client.read().optString("state")
+            if (st == "offered") {
+                recoveryFailStreak = 0
+                return 4
+            }
+            recoveryFailStreak = minOf(4, recoveryFailStreak + 1)
+            return minOf(30L, 5L shl (recoveryFailStreak - 1))
+        } catch (e: Exception) {
+            recoveryFailStreak = minOf(4, recoveryFailStreak + 1)
+            throw e
         } finally {
             client.close()
             recoveryClient = null
@@ -402,12 +434,19 @@ class InputShareService : Service() {
                     }
                     runCatching { activeSocket?.close() }
                     activeSocket = sock
-                    handleClient(sock)
+                    clientExec.execute { handleClient(sock) }
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "TLS server error", t)
                 updateStatus("직접 TLS 서버 오류: ${t.message}")
             }
+        }
+    }
+
+    private fun enqueueControl(queue: ArrayBlockingQueue<String>, line: String) {
+        if (!queue.offer(line)) {
+            queue.poll()
+            queue.offer(line)
         }
     }
 
@@ -417,7 +456,7 @@ class InputShareService : Service() {
         var writerThread: Thread? = null
         try {
             sock.tcpNoDelay = true
-            sock.soTimeout = 5000
+            sock.soTimeout = 3500
             sock.startHandshake()
 
             val reader = BufferedReader(InputStreamReader(sock.inputStream, StandardCharsets.UTF_8))
@@ -437,10 +476,16 @@ class InputShareService : Service() {
                 try {
                     val out = BufferedWriter(OutputStreamWriter(sock.outputStream, StandardCharsets.UTF_8))
                     while (writerOpen.get() && !sock.isClosed) {
-                        val line = queue.take()
-                        if (line == "__EOF__") break
-                        out.write(line)
-                        out.newLine()
+                        var line = queue.take()
+                        while (true) {
+                            if (line == "__EOF__") {
+                                out.flush()
+                                return@Thread
+                            }
+                            out.write(line)
+                            out.newLine()
+                            line = queue.poll() ?: break
+                        }
                         out.flush()
                     }
                 } catch (_: Exception) {
@@ -457,12 +502,14 @@ class InputShareService : Service() {
                 w = worker
             }
             if (w == null) {
-                queue.offer(JSONObject().put("type", "rejected").put("reason", "shizuku_unavailable").toString())
+                enqueueControl(queue, JSONObject().put("type", "rejected").put("reason", "shizuku_unavailable").toString())
+                Thread.sleep(30)
                 return
             }
             if (!JSONObject(w.initDevices()).optBoolean("ok")) return
             val probe = JSONObject(w.probe())
-            queue.offer(
+            enqueueControl(
+                queue,
                 probe
                     .put("type", "hello")
                     .put("protocol", 1)
@@ -497,8 +544,8 @@ class InputShareService : Service() {
         when (m.optString("type")) {
             "ping" -> {
                 val received = System.nanoTime()
-                w.heartbeat(m.optLong("epoch", 0L))
-                queue.offer(
+                enqueueControl(
+                    queue,
                     JSONObject()
                         .put("type", "pong")
                         .put("id", m.optLong("id"))
@@ -506,14 +553,15 @@ class InputShareService : Service() {
                         .put("sentNs", System.nanoTime())
                         .toString()
                 )
+                w.heartbeat(m.optLong("epoch", 0L))
             }
             "stop" -> {
                 w.releaseAll()
                 return false
             }
             "leave" -> {
-                val resp = w.leaveSession(m.optLong("epoch"))
-                queue.offer(resp)
+                val resp = w.leaveSession(m.optLong("epoch"), m.optBoolean("keepOverlay", false))
+                enqueueControl(queue, resp)
             }
             "enter" -> {
                 val resp = w.enterSession(
@@ -524,7 +572,7 @@ class InputShareService : Service() {
                     m.optDouble("position", 0.5).toFloat(),
                     m.optDouble("tilt", 0.0).toFloat()
                 )
-                queue.offer(resp)
+                enqueueControl(queue, resp)
             }
             "pointer" -> {
                 w.sendMouse(
@@ -539,43 +587,37 @@ class InputShareService : Service() {
             "keyboard" -> {
                 val arr = m.getJSONArray("report")
                 if (arr.length() == 8) {
-                    val report = ByteArray(8) { i -> arr.getInt(i).toByte() }
-                    w.sendKeyboard(m.getLong("epoch"), m.getLong("seq"), report, m.optBoolean("ack", false))
+                    for (i in 0 until 8) kbReport[i] = arr.getInt(i).toByte()
+                    w.sendKeyboard(m.getLong("epoch"), m.getLong("seq"), kbReport, m.optBoolean("ack", false))
                 }
             }
             "touchpad" -> {
                 val contacts = m.getJSONArray("c")
                 val n = minOf(5, contacts.length())
-                val ids = IntArray(5)
-                val tips = BooleanArray(5)
-                val xs = IntArray(5)
-                val ys = IntArray(5)
                 for (i in 0 until n) {
                     val item = contacts.getJSONArray(i)
-                    ids[i] = item.getInt(0)
-                    tips[i] = item.getInt(1) != 0
-                    xs[i] = item.getInt(2)
-                    ys[i] = item.getInt(3)
+                    tpIds[i] = item.getInt(0)
+                    tpTips[i] = item.getInt(1) != 0
+                    tpXs[i] = item.getInt(2)
+                    tpYs[i] = item.getInt(3)
                 }
                 w.sendTouchpad(
                     m.getLong("epoch"),
                     m.getLong("seq"),
-                    ids, tips, xs, ys, n,
+                    tpIds, tpTips, tpXs, tpYs, n,
                     m.optInt("t", 0),
                     m.optInt("b", 0) != 0,
                     m.optBoolean("ack", false)
                 )
             }
             "scroll" -> {
-                val resp = w.sendScroll(
+                w.sendScroll(
                     m.getLong("epoch"),
                     m.getLong("seq"),
                     m.getDouble("x").toFloat(),
                     m.getDouble("y").toFloat(),
-                    m.optInt("buttons", 0),
                     m.optBoolean("ack", false)
                 )
-                if (resp.isNotEmpty()) queue.offer(resp)
             }
             "transition" -> {
                 w.sendTransition(
@@ -591,35 +633,42 @@ class InputShareService : Service() {
     }
 
     private fun registerNsd(port: Int) {
-        unregisterNsd()
-        try {
-            val mgr = getSystemService(Context.NSD_SERVICE) as NsdManager
-            nsdManager = mgr
-            val info = NsdServiceInfo().apply {
-                serviceName = "MacTab-${Build.MODEL}"
-                serviceType = SERVICE_TYPE
-                setPort(port)
-                setAttribute("fp", Identity.fingerprint.take(16))
-                setAttribute("model", Build.MODEL)
-            }
-            val listener = object : NsdManager.RegistrationListener {
-                override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
-                    Log.i(TAG, "NSD registered: ${serviceInfo.serviceName} port=$port")
+        synchronized(nsdLock) {
+            unregisterNsdLocked()
+            if (stopped.get()) return
+            try {
+                val mgr = getSystemService(Context.NSD_SERVICE) as NsdManager
+                nsdManager = mgr
+                val info = NsdServiceInfo().apply {
+                    serviceName = "MacTab-${Build.MODEL}"
+                    serviceType = SERVICE_TYPE
+                    setPort(port)
+                    setAttribute("fp", Identity.fingerprint.take(16))
+                    setAttribute("model", Build.MODEL)
                 }
-                override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                    Log.w(TAG, "NSD register failed: $errorCode")
+                val listener = object : NsdManager.RegistrationListener {
+                    override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
+                        Log.i(TAG, "NSD registered: ${serviceInfo.serviceName} port=$port")
+                    }
+                    override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                        Log.w(TAG, "NSD register failed: $errorCode")
+                    }
+                    override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {}
+                    override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
                 }
-                override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {}
-                override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
+                nsdListener = listener
+                mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
+            } catch (t: Throwable) {
+                Log.w(TAG, "NSD error: $t")
             }
-            nsdListener = listener
-            mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
-        } catch (t: Throwable) {
-            Log.w(TAG, "NSD error: $t")
         }
     }
 
     private fun unregisterNsd() {
+        synchronized(nsdLock) { unregisterNsdLocked() }
+    }
+
+    private fun unregisterNsdLocked() {
         val mgr = nsdManager ?: return
         val l = nsdListener ?: return
         runCatching { mgr.unregisterService(l) }

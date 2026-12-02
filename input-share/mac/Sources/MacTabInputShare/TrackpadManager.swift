@@ -45,7 +45,8 @@ private typealias MTContactCallback = @convention(c) (
 ) -> Int32
 
 private final class MTCallbackBridge {
-    static let lock = OSAllocatedUnfairLock<TrackpadManager?>(initialState: nil)
+    struct Box { weak var manager: TrackpadManager? }
+    static let lock = OSAllocatedUnfairLock<Box>(initialState: Box())
 }
 
 private func mtContactHandler(
@@ -55,7 +56,7 @@ private func mtContactHandler(
     _ timestamp: Double,
     _ frame: Int32
 ) -> Int32 {
-    guard let manager = MTCallbackBridge.lock.withLock({ $0 }) else { return 0 }
+    guard let manager = MTCallbackBridge.lock.withLock({ $0.manager }) else { return 0 }
     manager.ingestFromMTThread(data: data, count: max(0, Int(numFingers)), timestamp: timestamp)
     return 0
 }
@@ -95,6 +96,7 @@ final class TrackpadManager {
     private let mtHandle: UnsafeMutableRawPointer?
     private var devices: [UnsafeMutableRawPointer] = []
     private var retainedList: CFArray?
+    private var retainedDefault: CFTypeRef?
     private var started = false
     private var loggedTouch = false
 
@@ -148,7 +150,7 @@ final class TrackpadManager {
             HandoffTrace.write("mt start no built-in devices")
             return
         }
-        MTCallbackBridge.lock.withLock { $0 = self }
+        MTCallbackBridge.lock.withLock { $0.manager = self }
         for dev in devices {
             reg(dev, mtContactHandler)
             let rc = startFn(dev, 0)
@@ -168,9 +170,10 @@ final class TrackpadManager {
                 _ = stopFn(dev)
             }
         }
-        MTCallbackBridge.lock.withLock { if $0 === self { $0 = nil } }
+        MTCallbackBridge.lock.withLock { if $0.manager === self { $0.manager = nil } }
         devices.removeAll()
         retainedList = nil
+        retainedDefault = nil
         started = false
         loggedTouch = false
         resetRemoteState()
@@ -197,16 +200,17 @@ final class TrackpadManager {
             let entry = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(id))
             if entry != 0 {
                 defer { IOObjectRelease(entry) }
+                var isTrackpad = false
                 // The sender may be the multitouch event service or its parent HID device.
                 if let builtIn = IORegistryEntrySearchCFProperty(entry, kIOServicePlane, "Built-In" as CFString,
                     kCFAllocatorDefault, IOOptionBits(kIORegistryIterateParents | kIORegistryIterateRecursively)) as? NSNumber {
                     let product = IORegistryEntrySearchCFProperty(entry, kIOServicePlane, "Product" as CFString,
                         kCFAllocatorDefault, IOOptionBits(kIORegistryIterateParents | kIORegistryIterateRecursively)) as? String
-                    let isTrackpad = builtIn.boolValue && (IOObjectConformsTo(entry, "AppleMultitouchDevice") != 0 ||
+                    isTrackpad = builtIn.boolValue && (IOObjectConformsTo(entry, "AppleMultitouchDevice") != 0 ||
                         product?.localizedCaseInsensitiveContains("trackpad") == true)
-                    builtInSenders[id] = isTrackpad
-                    return isTrackpad
                 }
+                if builtInSenders.count < 64 { builtInSenders[id] = isTrackpad }
+                return isTrackpad
             }
         }
         // Quartz marks synthesized touch mouse events even on systems without a usable sender ID.
@@ -287,7 +291,7 @@ final class TrackpadManager {
     }
 
     private func processMain(_ touches: [MTRawContact], timestamp: Double) {
-        guard started else { return }
+        guard started, activityLock.withLock({ $0.emitFrames }) else { return }
         if !loggedTouch, !touches.isEmpty {
             loggedTouch = true
             let summary = touches.prefix(5).map { "\($0.rawId):\($0.state)@(\(String(format: "%.2f", $0.x)),\(String(format: "%.2f", $0.y)))" }.joined(separator: ",")
@@ -384,7 +388,10 @@ final class TrackpadManager {
         }
         if result.isEmpty, let fDefault = dlsym(handle, "MTDeviceCreateDefault") {
             let createDefault = unsafeBitCast(fDefault, to: CreateDefaultFn.self)
-            if let dev = createDefault() { result.append(dev) }
+            if let dev = createDefault() {
+                retainedDefault = Unmanaged<CFTypeRef>.fromOpaque(dev).takeRetainedValue()
+                result.append(dev)
+            }
         }
         return result
     }

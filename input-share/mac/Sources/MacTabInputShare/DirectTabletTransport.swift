@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import Network
 import Security
+import os
 
 struct DirectTabletTarget: Equatable, Hashable {
     let id: String
@@ -35,12 +36,18 @@ final class DirectTabletTransport {
     private let queue = DispatchQueue(label: "mactab.inputshare.directtablet", qos: .userInteractive)
     private var connection: NWConnection?
     private var generation = 0
+    private let liveGeneration = OSAllocatedUnfairLock<Int>(initialState: 0)
     private var buffer = Data()
     private var timer: DispatchSourceTimer?
     private var heartbeatGeneration = 0
     private var receivedHello = false
+    private var helloSent = false
     private var pendingSends = 0
+    private var coalescedPointer: [String: Any]?
     private var pingID: UInt64 = 0
+    private var lastInputSent = -Double.infinity
+    private var lastConfirmedInput = -Double.infinity
+    private var lastConfirmedSequence: UInt64 = 0
     private var fastPing = false
     private var activeEpoch: UInt64 = 0
 
@@ -162,7 +169,8 @@ final class DirectTabletTransport {
             self.cleanup()
             self.generation += 1
             let g = self.generation
-            self.status("\(target.model)에 직접 TLS (Shizuku) 연결 중")
+            self.liveGeneration.withLock { $0 = g }
+            self.status("\(target.model)에 직접 TLS (Shizuku) 연결 중", generation: g)
 
             let endpoint: NWEndpoint
             if let host = target.host, !host.isEmpty, let port = NWEndpoint.Port(rawValue: target.port) {
@@ -201,6 +209,7 @@ final class DirectTabletTransport {
                 switch state {
                 case .ready:
                     self.sendNow(["type": "hello", "protocol": 1, "token": target.token], generation: g)
+                    self.helloSent = true
                     self.receive(conn, generation: g)
                     self.startHeartbeat(generation: g)
                 case .failed(let err):
@@ -223,7 +232,10 @@ final class DirectTabletTransport {
     }
 
     func send(_ message: [String: Any]) {
-        queue.async { self.sendNow(message, generation: self.generation) }
+        queue.async {
+            guard self.helloSent else { return }
+            self.enqueueOrSend(message, generation: self.generation)
+        }
     }
 
     func setActiveEpoch(_ epoch: UInt64) {
@@ -232,6 +244,9 @@ final class DirectTabletTransport {
 
     func setInteractive(_ on: Bool, epoch: UInt64 = 0) {
         queue.async {
+            self.lastInputSent = -.infinity
+            self.lastConfirmedSequence = 0
+            self.lastConfirmedInput = -.infinity
             self.activeEpoch = on ? epoch : 0
             guard self.fastPing != on else { return }
             self.fastPing = on
@@ -242,8 +257,39 @@ final class DirectTabletTransport {
     func stop() {
         queue.async {
             self.generation += 1
+            self.liveGeneration.withLock { $0 = self.generation }
             self.cleanup()
         }
+    }
+
+    private func enqueueOrSend(_ message: [String: Any], generation g: Int) {
+        guard connection != nil, generation == g else { return }
+        if (message["type"] as? String) == "pointer", message["ack"] == nil, pendingSends > 0 {
+            let epoch = (message["epoch"] as? NSNumber)?.uint64Value ?? 0
+            let buttons = (message["buttons"] as? NSNumber)?.intValue ?? 0
+            if var prev = coalescedPointer {
+                let prevEpoch = (prev["epoch"] as? NSNumber)?.uint64Value ?? 0
+                let prevButtons = (prev["buttons"] as? NSNumber)?.intValue ?? 0
+                if prevEpoch == epoch && prevButtons == buttons {
+                    let dx = ((prev["dx"] as? NSNumber)?.intValue ?? 0) + ((message["dx"] as? NSNumber)?.intValue ?? 0)
+                    let dy = ((prev["dy"] as? NSNumber)?.intValue ?? 0) + ((message["dy"] as? NSNumber)?.intValue ?? 0)
+                    prev["dx"] = max(-32767, min(32767, dx))
+                    prev["dy"] = max(-32767, min(32767, dy))
+                    if let seq = message["seq"] { prev["seq"] = seq }
+                    coalescedPointer = prev
+                    return
+                }
+                coalescedPointer = nil
+                sendNow(prev, generation: g)
+            }
+            coalescedPointer = message
+            return
+        }
+        if let pending = coalescedPointer {
+            coalescedPointer = nil
+            sendNow(pending, generation: g)
+        }
+        sendNow(message, generation: g)
     }
 
     private func sendNow(_ message: [String: Any], generation g: Int) {
@@ -256,11 +302,19 @@ final class DirectTabletTransport {
             var data = try JSONSerialization.data(withJSONObject: message)
             data.append(10)
             guard data.count <= 4096 else { throw ShareError.message("입력 메시지 크기 초과") }
+            if fastPing, message["seq"] != nil { lastInputSent = ProcessInfo.processInfo.systemUptime }
             pendingSends += 1
             c.send(content: data, completion: .contentProcessed { [weak self] error in
                 guard let self, self.generation == g else { return }
                 self.pendingSends -= 1
-                if let error { self.fail(error.localizedDescription, generation: g) }
+                if let error {
+                    self.fail(error.localizedDescription, generation: g)
+                    return
+                }
+                if self.pendingSends == 0, let pending = self.coalescedPointer {
+                    self.coalescedPointer = nil
+                    self.sendNow(pending, generation: g)
+                }
             })
         } catch {
             fail(error.localizedDescription, generation: g)
@@ -281,7 +335,17 @@ final class DirectTabletTransport {
                         return
                     }
                     if object["type"] as? String == "hello" { self.receivedHello = true }
-                    DispatchQueue.main.async { self.onMessage?(object) }
+                    if self.fastPing, object["type"] as? String == "state",
+                       (object["epoch"] as? NSNumber)?.uint64Value == self.activeEpoch,
+                       let sequence = (object["lastSeq"] as? NSNumber)?.uint64Value,
+                       sequence > self.lastConfirmedSequence {
+                        self.lastConfirmedSequence = sequence
+                        self.lastConfirmedInput = ProcessInfo.processInfo.systemUptime
+                    }
+                    DispatchQueue.main.async {
+                        guard self.liveGeneration.withLock({ $0 == g }) else { return }
+                        self.onMessage?(object)
+                    }
                 }
                 if self.buffer.count > 8192 {
                     self.fail("입력 상태 메시지 크기 초과", generation: g)
@@ -309,6 +373,8 @@ final class DirectTabletTransport {
         t.schedule(deadline: .now() + .milliseconds(intervalMs), repeating: .milliseconds(intervalMs), leeway: .milliseconds(leewayMs))
         t.setEventHandler { [weak self] in
             guard let self, self.generation == g else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if self.fastPing && now - min(self.lastInputSent, self.lastConfirmedInput) < 0.075 { return }
             self.pingID &+= 1
             var payload: [String: Any] = ["type": "ping", "id": self.pingID]
             if self.activeEpoch > 0 { payload["epoch"] = self.activeEpoch }
@@ -320,21 +386,35 @@ final class DirectTabletTransport {
     private func fail(_ message: String, generation g: Int) {
         guard generation == g else { return }
         generation += 1
+        let nextG = generation
+        liveGeneration.withLock { $0 = nextG }
         cleanup()
-        DispatchQueue.main.async { self.onFailure?(message) }
+        DispatchQueue.main.async {
+            guard self.liveGeneration.withLock({ $0 == nextG }) else { return }
+            self.onFailure?(message)
+        }
     }
 
-    private func status(_ text: String) {
-        DispatchQueue.main.async { self.onStatus?(text) }
+    private func status(_ text: String, generation g: Int) {
+        DispatchQueue.main.async {
+            guard self.liveGeneration.withLock({ $0 == g }) else { return }
+            self.onStatus?(text)
+        }
     }
 
     private func cleanup() {
         timer?.cancel(); timer = nil
+        connection?.stateUpdateHandler = nil
         connection?.cancel(); connection = nil
-        buffer.removeAll()
+        buffer.removeAll(keepingCapacity: false)
         receivedHello = false
+        helloSent = false
         pendingSends = 0
+        coalescedPointer = nil
         fastPing = false
         activeEpoch = 0
+        lastInputSent = -.infinity
+        lastConfirmedSequence = 0
+        lastConfirmedInput = -.infinity
     }
 }

@@ -75,11 +75,11 @@ final class PointerCapture {
                 view.applyEmptyCursor()
                 if !self.hidNSCursor { NSCursor.hide(); self.hidNSCursor = true }
                 if !self.disconnected {
-                    guard CGAssociateMouseAndMouseCursorPosition(0) == .success else { completion(false); return }
+                    guard CGAssociateMouseAndMouseCursorPosition(0) == .success else { self.rollbackPreAcquire(); completion(false); return }
                     self.disconnected = true
                 }
                 if self.hiddenDisplay == nil {
-                    guard CGDisplayHideCursor(screen.id) == .success else { completion(false); return }
+                    guard CGDisplayHideCursor(screen.id) == .success else { self.rollbackPreAcquire(); completion(false); return }
                     self.hiddenDisplay = screen.id
                 }
                 self.engaged = true
@@ -89,14 +89,25 @@ final class PointerCapture {
                 completion(true)
             } else if ProcessInfo.processInfo.systemUptime < deadline {
                 DispatchQueue.main.asyncAfter(deadline:.now()+0.002,execute:attempt)
-            } else { completion(false) }
+            } else {
+                self.rollbackPreAcquire()
+                completion(false)
+            }
         }
         attempt()
     }
 
+    private func rollbackPreAcquire() {
+        if disconnected { CGAssociateMouseAndMouseCursorPosition(1); disconnected = false }
+        if let hiddenDisplay { CGDisplayShowCursor(hiddenDisplay); self.hiddenDisplay = nil }
+        if hidNSCursor { NSCursor.unhide(); hidNSCursor = false }
+        window?.orderOut(nil)
+        previousApp = nil
+    }
+
     func hold() {
         guard engaged, NSApp.isActive else { return }
-        (window?.contentView as? CaptureView)?.applyEmptyCursor()
+        (window?.contentView as? CaptureView)?.applyEmptyCursorOnly()
         if let p = CGEvent(source:nil)?.location, hypot(p.x-parkingPoint.x,p.y-parkingPoint.y) > 1 {
             warp(to:parkingPoint)
         }
@@ -150,6 +161,9 @@ private final class CaptureView: NSView {
     override func mouseMoved(with event:NSEvent) { emptyCursor.set() }
     func applyEmptyCursor() {
         window?.invalidateCursorRects(for:self)
+        emptyCursor.set()
+    }
+    func applyEmptyCursorOnly() {
         emptyCursor.set()
     }
     override func scrollWheel(with event:NSEvent) {}
